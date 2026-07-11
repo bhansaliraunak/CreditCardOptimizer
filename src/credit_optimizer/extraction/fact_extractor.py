@@ -1,0 +1,167 @@
+"""
+Structured Fact Extractor.
+
+Uses LLM to parse retrieved text chunks into typed ExtractedCardFacts.
+
+Design:
+- LLM is given the retrieved context + a strict JSON schema
+- LLM outputs JSON only — no prose
+- JSON is validated by Pydantic
+- If extraction fails, we fall back to conservative defaults and flag uncertainty
+
+This is the second LLM call in the system (first is intent extraction).
+Both LLM calls are in the SUPPORT layer, not the reasoning layer.
+"""
+
+import json
+from .fact_schema import ExtractedCardFacts, EarnRate, RedemptionValue, MilestoneRule, RewardExclusion, ActiveOffer
+from ..config import settings
+from ..retrieval.retriever import RetrievalResult
+from ..llm.base import get_llm
+
+
+EXTRACTION_SYSTEM_PROMPT = """
+You are a financial data extraction engine. You parse credit card reward documentation
+into structured JSON. You extract ONLY what is explicitly stated in the provided text.
+You do NOT infer, estimate, or assume. If a field is not stated, omit it or use null.
+
+Output ONLY valid JSON conforming to the schema below. No prose. No markdown. No explanation.
+
+Schema:
+{
+  "card_id": "string",
+  "card_name": "string",
+  "annual_fee_inr": number,
+  "earn_rates": [
+    {"category": "string", "points_per_100_inr": number, "reward_unit": "string", "effective_date": "YYYY-MM-DD"}
+  ],
+  "redemption_values": [
+    {"path_id": "string", "path_description": "string", "value_per_point_inr": number, "minimum_points": number, "conditions": ["string"]}
+  ],
+  "milestones": [
+    {"milestone_id": "string", "threshold_inr": number, "benefit_description": "string", "benefit_value_inr": number, "resets": "string"}
+  ],
+  "exclusions": ["category_string"],
+  "offers": [
+    {"merchant": "string", "discount_pct": number, "cap_inr": number, "valid_until": "YYYY-MM-DD"}
+  ]
+}
+
+If the text contains an UPDATE (devaluation, enhancement), extract the NEW values — not the old ones.
+Mark updated fields with the new effective_date from the update document.
+""".strip()
+
+
+class FactExtractor:
+
+    def __init__(self):
+        self._llm = get_llm(settings.llm_provider)
+
+    async def extract(
+        self,
+        card_id: str,
+        retrieval_result: RetrievalResult,
+    ) -> ExtractedCardFacts:
+        """
+        Extract structured card facts from retrieved chunks.
+        """
+        context = retrieval_result.as_context_string()
+        prompt = f"Card ID: {card_id}\n\nRetrieved documentation:\n\n{context}\n\nExtract all facts:"
+
+        raw = await self._llm.generate(
+            system=EXTRACTION_SYSTEM_PROMPT,
+            prompt=prompt,
+            max_tokens=2000,
+        )
+        raw = raw.replace("```json", "").replace("```", "").strip()
+
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return self._fallback_facts(card_id)
+
+        # Determine freshness from most recent chunk
+        all_chunks = retrieval_result.primary_chunks + retrieval_result.context_chunks
+        dates = [c.effective_date for c in all_chunks]
+        freshest_date = max(dates) if dates else "unknown"
+        has_update = any(
+            c.collection.value == "card_updates" for c in all_chunks
+        )
+
+        chunk_ids = [c.chunk_id for c in all_chunks]
+
+        return ExtractedCardFacts(
+            card_id=card_id,
+            card_name=data.get("card_name", card_id),
+            earn_rates=[
+                EarnRate(
+                    card_id=card_id,
+                    category=str(r["category"]) if r.get("category") else "",
+                    points_per_100_inr=float(r["points_per_100_inr"]) if r.get("points_per_100_inr") is not None else 0.0,
+                    reward_unit=str(r.get("reward_unit", "points")),
+                    effective_date=str(r.get("effective_date", freshest_date)),
+                    source_chunk_id=chunk_ids[0] if chunk_ids else "",
+                )
+                for r in data.get("earn_rates", [])
+            ],
+            redemption_values=[
+                RedemptionValue(
+                    card_id=card_id,
+                    path_id=str(r.get("path_id", f"path_{i}")),
+                    path_description=str(r.get("path_description", "")),
+                    value_per_point_inr=float(r["value_per_point_inr"]) if r.get("value_per_point_inr") is not None else 0.0,
+                    minimum_points=int(r.get("minimum_points") or 0),
+                    conditions=[str(c) for c in r.get("conditions", [])],
+                    effective_date=freshest_date,
+                    source_chunk_id=chunk_ids[0] if chunk_ids else "",
+                )
+                for i, r in enumerate(data.get("redemption_values", []))
+            ],
+            milestones=[
+                MilestoneRule(
+                    card_id=card_id,
+                    milestone_id=m.get("milestone_id", f"milestone_{i}"),
+                    threshold_inr=m["threshold_inr"],
+                    benefit_description=m.get("benefit_description", ""),
+                    benefit_value_inr=m.get("benefit_value_inr") or 0,
+                    resets=str(m.get("resets", "annual")) if m.get("resets") is not None else "annual",
+                    effective_date=freshest_date,
+                    source_chunk_id=chunk_ids[0] if chunk_ids else "",
+                )
+                for i, m in enumerate(data.get("milestones", []))
+            ],
+            exclusions=[
+                RewardExclusion(
+                    card_id=card_id,
+                    excluded_category=cat if isinstance(cat, str) else cat.get("category_string", str(cat)),
+                    source_chunk_id=chunk_ids[0] if chunk_ids else ""
+                )
+                for cat in data.get("exclusions", [])
+            ],
+            offers=[
+                ActiveOffer(
+                    card_id=card_id,
+                    merchant=str(o["merchant"]) if o.get("merchant") else "",
+                    discount_pct=float(o.get("discount_pct") or 0),
+                    cap_inr=float(o.get("cap_inr") or 0),
+                    valid_until=str(o.get("valid_until", "")),
+                    source_chunk_id=chunk_ids[0] if chunk_ids else "",
+                )
+                for o in data.get("offers", [])
+            ],
+            annual_fee_inr=data.get("annual_fee_inr") or 0,
+            data_freshness_date=freshest_date,
+            has_recent_update=has_update,
+            source_chunk_ids=chunk_ids,
+        )
+
+    def _fallback_facts(self, card_id: str) -> ExtractedCardFacts:
+        return ExtractedCardFacts(
+            card_id=card_id, card_name=card_id,
+            earn_rates=[], redemption_values=[], milestones=[],
+            exclusions=[], offers=[], annual_fee_inr=0,
+            data_freshness_date="unknown", has_recent_update=False,
+            source_chunk_ids=[],
+        )
+
+# Made with Bob

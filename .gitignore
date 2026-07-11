@@ -1,0 +1,22 @@
+# Python virtual environment
+src/cc/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Distribution / packaging
+*.egg-info/
+dist/
+build/
+site-packages/
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+
+# XML files
+*.xml
