@@ -1,0 +1,39 @@
+[tool.poetry]
+name = "credit-optimizer"
+version = "0.2.0"
+description = "RAG-powered Credit Card Optimization Model"
+packages = [{include = "credit_optimizer", from = "src"}]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+anthropic = "^0.28.0"
+chromadb = "^0.5.0"
+sentence-transformers = "^3.0.0"
+langchain-text-splitters = "^0.2.0"
+pypdf = "^4.2.0"
+beautifulsoup4 = "^4.12.0"
+markdownify = "^0.12.0"
+requests = "^2.32.0"
+pydantic = "^2.7.0"
+pydantic-settings = "^2.3.0"
+sqlalchemy = "^2.0.30"
+aiosqlite = "^0.20.0"
+structlog = "^24.2.0"
+python-dotenv = "^1.0.1"
+rich = "^13.7.0"           # CLI display
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.2.0"
+pytest-asyncio = "^0.23.7"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+
+[tool.poetry.scripts]
+optimize = "credit_optimizer.cli:main"
+ingest = "credit_optimizer.ingestion.ingestion_pipeline:ingest_cli"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
