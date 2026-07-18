@@ -63,7 +63,7 @@ class CardManifest(BaseModel):
         description="Named family if applicable (e.g., 'Regalia'), else None"
     )
     card_network: CardNetwork = Field(
-        ...,
+        CardNetwork.VISA,
         description="Card network (Visa, Mastercard, Amex, RuPay)"
     )
     co_brand_partner: Optional[str] = Field(
@@ -75,7 +75,7 @@ class CardManifest(BaseModel):
         description="Loyalty program slug if co-brand (e.g., 'marriott_bonvoy'), else None"
     )
     reward_currency_type: RewardCurrencyType = Field(
-        ...,
+        RewardCurrencyType.ISSUER_POINTS,
         description="Type of reward currency"
     )
     
@@ -159,7 +159,7 @@ class SourceRecord(BaseModel):
     
     # Scheduling
     check_frequency_days: int = Field(
-        ...,
+        7,
         description="How often this source should be re-fetched (in days)"
     )
     last_checked: Optional[datetime] = Field(

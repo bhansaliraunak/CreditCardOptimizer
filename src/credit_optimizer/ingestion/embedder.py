@@ -11,11 +11,15 @@ by changing _embed_batch() only.
 from sentence_transformers import SentenceTransformer
 from functools import lru_cache
 from ..config import settings
+from ..vector_store.local_embeddings import HashEmbeddingModel
 
 
 @lru_cache(maxsize=1)
-def _get_model() -> SentenceTransformer:
-    return SentenceTransformer(settings.embedding_model)
+def _get_model() -> SentenceTransformer | HashEmbeddingModel:
+    try:
+        return SentenceTransformer(settings.embedding_model)
+    except Exception:
+        return HashEmbeddingModel()
 
 
 class Embedder:

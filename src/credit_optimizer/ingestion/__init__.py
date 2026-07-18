@@ -18,7 +18,13 @@ from .chunker import SemanticChunker
 from .metadata_tagger import MetadataTagger
 from .validator import AuthorityValidator, ValidationError
 from .embedder import Embedder
-from .ingestion_pipeline import IngestionPipeline
+
+
+def __getattr__(name):
+    if name == "IngestionPipeline":
+        from .ingestion_pipeline import IngestionPipeline
+        return IngestionPipeline
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     # Acquisition

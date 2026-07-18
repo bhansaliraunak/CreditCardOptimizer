@@ -12,6 +12,7 @@ import chromadb
 from chromadb.config import Settings
 from sentence_transformers import SentenceTransformer
 import structlog
+from .local_embeddings import HashEmbeddingModel
 
 logger = structlog.get_logger(__name__)
 
@@ -56,11 +57,24 @@ class VectorStore:
             )
         )
         
-        # Initialize embedding model
-        self.embedding_model = SentenceTransformer(embedding_model)
+        # Initialize embedding model. In first-run/offline environments the
+        # configured model may not be cached yet, so use a deterministic local
+        # fallback instead of failing during CLI startup.
+        try:
+            self.embedding_model = SentenceTransformer(embedding_model)
+            embedding_backend = "sentence_transformer"
+        except Exception as exc:
+            self.embedding_model = HashEmbeddingModel()
+            embedding_backend = "hash_fallback"
+            logger.warning(
+                "embedding_model_fallback",
+                model=embedding_model,
+                error=str(exc),
+            )
         logger.info(
             "embedding_model_loaded",
             model=embedding_model,
+            backend=embedding_backend,
             dimensions=self.embedding_model.get_sentence_embedding_dimension(),
         )
         

@@ -20,6 +20,7 @@ class AuthorityTier(IntEnum):
     MITC_PDF = 1              # Most Important Terms & Conditions
     OFFICIAL_TNC_PAGE = 2     # Official bank T&C web pages
     OFFICIAL_PRODUCT_PAGE = 3 # Official bank product pages
+    ISSUER_WEBSITE = 3        # Backward-compatible name for product pages
     PRESS_RELEASE = 4         # Bank press releases / announcements
     ESTABLISHED_JOURNALISM = 5 # CardExpert, ET Money, Moneycontrol
     COMMUNITY = 6             # Technofino, Reddit India finance

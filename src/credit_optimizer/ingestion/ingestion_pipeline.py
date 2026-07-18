@@ -116,14 +116,14 @@ def ingest_cli():
 
     if command == "file":
         count = pipeline.ingest_file(sys.argv[2])
-        print(f"✓ Ingested {count} chunks")
+        print(f"OK: Ingested {count} chunks")
     elif command == "url":
         count = pipeline.ingest_url(sys.argv[2])
-        print(f"✓ Ingested {count} chunks from URL")
+        print(f"OK: Ingested {count} chunks from URL")
     elif command == "all":
         results = pipeline.ingest_directory(sys.argv[2])
         total = sum(results.values())
-        print(f"✓ Ingested {total} chunks from {len(results)} files")
+        print(f"OK: Ingested {total} chunks from {len(results)} files")
 
 
 if __name__ == "__main__":

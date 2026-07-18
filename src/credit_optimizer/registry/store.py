@@ -25,6 +25,14 @@ from .authority_tiers import AuthorityTier, get_check_frequency
 logger = structlog.get_logger()
 
 
+class ClosingConnection(sqlite3.Connection):
+    """SQLite connection that closes when used as a context manager."""
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        super().__exit__(exc_type, exc_value, traceback)
+        self.close()
+
+
 class RegistryStore:
     """
     SQLite-based registry store for card and source metadata.
@@ -51,13 +59,13 @@ class RegistryStore:
         with open(schema_path, 'r') as f:
             schema_sql = f.read()
         
-        with sqlite3.connect(self.db_path) as conn:
+        with sqlite3.connect(self.db_path, factory=ClosingConnection) as conn:
             conn.executescript(schema_sql)
             conn.commit()
     
     def _get_connection(self) -> sqlite3.Connection:
         """Get a database connection with row factory."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, factory=ClosingConnection)
         conn.row_factory = sqlite3.Row
         return conn
     
