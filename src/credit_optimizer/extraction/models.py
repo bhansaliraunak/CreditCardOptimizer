@@ -6,7 +6,15 @@ Defines structured fact objects extracted from retrieved chunks.
 
 from datetime import datetime
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
+
+from ..classification import (
+    CardCategory,
+    FeeTier,
+    classify_category,
+    classify_fee_tier,
+    is_fee_waiver_eligible,
+)
 
 
 class EarnRate(BaseModel):
@@ -169,7 +177,13 @@ class ExtractedCardFacts(BaseModel):
         default=None,
         description="Joining fee including GST"
     )
-    
+
+    # Classification (per credit-card tiering guidelines)
+    primary_category: Optional[CardCategory] = Field(
+        default=None,
+        description="Primary value proposition; inferred from identity/earn rates if unset"
+    )
+
     # Quality metadata
     quality_flags: ExtractionQualityFlags = Field(
         ...,
@@ -185,6 +199,42 @@ class ExtractedCardFacts(BaseModel):
         default="llm",
         description="Extraction method: llm, manual, or hybrid"
     )
+
+    # Fees on this model are stored *including* GST, so GST is stripped before
+    # tier classification to comply with the guidelines.
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def fee_tier(self) -> FeeTier:
+        """Fee tier derived from joining/annual fee (excluding GST)."""
+        return classify_fee_tier(
+            self.joining_fee_inr,
+            self.annual_fee_inr,
+            includes_gst=True,
+        )
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def fee_tier_label(self) -> str:
+        return self.fee_tier.label
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def fee_waiver_eligible(self) -> bool:
+        """Whether the annual fee can be waived on a spend threshold."""
+        return is_fee_waiver_eligible(self.annual_fee_waiver_condition)
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def category(self) -> CardCategory:
+        """Resolved primary category (explicit value or inferred heuristically)."""
+        if self.primary_category is not None:
+            return self.primary_category
+        return classify_category(
+            card_name=self.card_name,
+            reward_currency_type=self.reward_currency_type,
+            co_brand_partner=self.co_brand_partner,
+            earn_rate_categories=[er.category for er in self.earn_rates],
+        )
 
 
 # Made with Bob

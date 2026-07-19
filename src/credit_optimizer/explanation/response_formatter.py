@@ -65,21 +65,25 @@ class ResponseFormatter:
         """
         if not result.success:
             return self._format_error_response(result)
-        
+
         if result.disambiguation_needed:
             return self._format_disambiguation_response(result)
-        
+
+        # Broad "help me choose" query: ask clarifying questions before recommending.
+        if result.clarifying_questions_needed:
+            return self._format_clarifying_response(result)
+
         # Route to appropriate formatter based on query type
         if result.query_type == QueryType.TRANSACTION_OPTIMIZATION:
             return self._format_transaction_response(result, card_facts, retrieval_results)
-        
+
         elif result.query_type == QueryType.CARD_COMPARISON:
             return self._format_comparison_response(result, card_facts)
-        
+
         elif result.query_type == QueryType.MILESTONE_ADVICE:
             return self._format_milestone_response(result)
-        
-        elif result.query_type == QueryType.ACQUISITION:
+
+        elif result.query_type in (QueryType.ACQUISITION, QueryType.BROAD_RECOMMENDATION):
             return self._format_acquisition_response(result, card_facts)
         
         elif result.query_type == QueryType.REDEMPTION:
@@ -225,25 +229,117 @@ class ResponseFormatter:
     ) -> str:
         """Format response for acquisition recommendation."""
         lines = ["**Card Acquisition Recommendation**", ""]
-        
+
         if result.top_card_name:
             lines.append(f"**Recommended: {result.top_card_name}**")
-            
+
             if result.top_card_utility_inr:
                 lines.append(f"Expected value: ₹{result.top_card_utility_inr:.2f} per typical transaction")
-            
-            lines.append("")
-        
+
+            # Structured card details per the guidelines' Output Format section.
+            details = self._format_card_details(
+                result.top_card_id, card_facts, why=result.explanation
+            )
+            if details:
+                lines.append("")
+                lines.append(details)
+
         if result.explanation:
+            lines.append("")
             lines.append(result.explanation)
-        
+
         if result.alternative_cards:
             lines.append("")
             lines.append("**Other Options:**")
             for alt in result.alternative_cards[:3]:
                 lines.append(f"- {alt['card_name']}: ₹{alt['utility_inr']:.2f}")
-        
+
         return "\n".join(lines)
+
+    def _format_clarifying_response(self, result: ReasoningResult) -> str:
+        """Format a clarifying-questions prompt for a broad recommendation query."""
+        lines = []
+
+        if result.explanation:
+            lines.append(result.explanation)
+        else:
+            lines.append(
+                "To recommend the right card I need a little more about you. "
+                "Could you share the following?"
+            )
+            lines.append("")
+            for i, question in enumerate(result.clarifying_questions, 1):
+                lines.append(f"{i}. {question}")
+
+        return "\n".join(lines)
+
+    def _format_card_details(
+        self,
+        card_id: Optional[str],
+        card_facts: Optional[Dict[str, ExtractedCardFacts]],
+        why: str = "",
+    ) -> Optional[str]:
+        """
+        Render the required output fields for a recommended card.
+
+        Per the guidelines, every recommended card must surface: Card Name,
+        Category, Fee Tier, Joining Fee, Annual Fee, Fee Waiver Criteria (if
+        applicable), Key Benefits, Ideal User Profile, and Why it matches.
+        """
+        if not card_id or not card_facts or card_id not in card_facts:
+            return None
+
+        facts = card_facts[card_id]
+        lines: List[str] = ["**Card Details**"]
+        lines.append(f"- Card Name: {facts.card_name}")
+        lines.append(f"- Category: {facts.category.label}")
+        lines.append(f"- Fee Tier: {facts.fee_tier.label} ({facts.fee_tier.fee_range_label})")
+
+        joining = facts.joining_fee_inr or 0.0
+        annual = facts.annual_fee_inr or 0.0
+        lines.append(f"- Joining Fee: ₹{joining:,.0f}")
+        lines.append(f"- Annual Fee: ₹{annual:,.0f}")
+
+        if facts.fee_waiver_eligible and facts.annual_fee_waiver_condition:
+            lines.append(f"- Fee Waiver Criteria: {facts.annual_fee_waiver_condition}")
+
+        key_benefits = self._summarize_key_benefits(facts)
+        if key_benefits:
+            lines.append(f"- Key Benefits: {key_benefits}")
+
+        lines.append(f"- Ideal User Profile: {self._ideal_user_profile(facts)}")
+
+        if why:
+            lines.append(f"- Why it matches: {why}")
+
+        return "\n".join(lines)
+
+    def _summarize_key_benefits(self, facts: ExtractedCardFacts) -> str:
+        """Build a short comma-separated summary of a card's headline benefits."""
+        benefits: List[str] = []
+
+        if facts.earn_rates:
+            top = max(facts.earn_rates, key=lambda er: er.points_per_100)
+            benefits.append(
+                f"{top.points_per_100:g} {top.reward_unit}/₹100 on {top.category}"
+            )
+
+        if facts.milestones:
+            benefits.append(f"{len(facts.milestones)} spend milestone(s)")
+
+        if facts.redemption_paths:
+            best = max(facts.redemption_paths, key=lambda rp: rp.value_per_point_inr)
+            benefits.append(
+                f"redeem up to ₹{best.value_per_point_inr:.2f}/point"
+            )
+
+        return "; ".join(benefits)
+
+    def _ideal_user_profile(self, facts: ExtractedCardFacts) -> str:
+        """Describe the audience a card's category + fee tier targets."""
+        category = facts.category.label
+        tier = facts.fee_tier.label
+        return f"{category} spenders comfortable with a {tier} fee tier"
     
     def _format_redemption_response(self, result: ReasoningResult) -> str:
         """Format response for redemption advice."""

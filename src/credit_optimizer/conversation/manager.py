@@ -319,6 +319,9 @@ Could you be more specific? For example, mention the issuer (HDFC, Axis, etc.) o
             query_type = QueryType.MILESTONE_ADVICE
         elif extracted_intent.is_about_devaluation:
             query_type = QueryType.DEVALUATION_IMPACT
+        elif extracted_intent.is_broad_recommendation:
+            # Generic "best card?" query: gather profile before recommending.
+            query_type = QueryType.BROAD_RECOMMENDATION
         elif extracted_intent.intent_type == "recommendation":
             query_type = QueryType.TRANSACTION_OPTIMIZATION
         else:

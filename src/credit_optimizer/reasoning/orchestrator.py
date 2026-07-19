@@ -106,7 +106,10 @@ class ReasoningOrchestrator:
             
             elif query_type == QueryType.GENERAL_STRATEGY:
                 return await self._handle_general_strategy(context)
-            
+
+            elif query_type == QueryType.BROAD_RECOMMENDATION:
+                return await self._handle_broad_recommendation(context)
+
             else:
                 return self._create_error_result(
                     query_type=query_type,
@@ -697,10 +700,61 @@ class ReasoningOrchestrator:
             confidence_score=0.8,
         )
     
+    async def _handle_broad_recommendation(
+        self,
+        context: ReasoningContext,
+    ) -> ReasoningResult:
+        """
+        Handle a broad/generic recommendation query.
+
+        Per the tiering guidelines, generic requests ("best travel card?",
+        "which card should I get?") must not jump straight to a specific card.
+        We first check whether enough profile information exists; if not, we
+        return clarifying questions. Once the profile is rich enough, we defer to
+        the acquisition handler which recommends within the user's category and
+        fee tier.
+        """
+        from ..conversation.clarifying_questions import (
+            CLARIFYING_QUESTIONS,
+            build_clarifying_message,
+            has_sufficient_profile,
+        )
+
+        intent = context.query_intent
+
+        primary_goal_known = bool(intent.category or intent.card_family_filter)
+        annual_spend_known = bool(context.monthly_spend_by_category)
+        signals_present = sum(
+            [
+                primary_goal_known,
+                annual_spend_known,
+                bool(context.held_card_ids),
+            ]
+        )
+
+        if not has_sufficient_profile(
+            primary_goal_known=primary_goal_known,
+            annual_spend_known=annual_spend_known,
+            signals_present=signals_present,
+        ):
+            return ReasoningResult(
+                query_type=QueryType.BROAD_RECOMMENDATION,
+                success=True,
+                clarifying_questions_needed=True,
+                clarifying_questions=list(CLARIFYING_QUESTIONS),
+                explanation=build_clarifying_message(),
+                confidence_score=1.0,
+            )
+
+        # Enough profile info: recommend via the acquisition path.
+        result = await self._handle_acquisition(context)
+        result.query_type = QueryType.BROAD_RECOMMENDATION
+        return result
+
     # ========================================================================
     # HELPER METHODS
     # ========================================================================
-    
+
     async def _resolve_candidate_cards(
         self,
         context: ReasoningContext,
