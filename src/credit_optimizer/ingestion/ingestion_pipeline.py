@@ -9,7 +9,7 @@ Called by humans (or a cron job) when:
 - A policy changes
 
 Usage:
-    python -m credit_optimizer.ingestion.ingestion_pipeline ingest ./knowledge_base/cards/axis_atlas/2025-02-update.md
+    python -m credit_optimizer.ingestion.ingestion_pipeline ingest ./knowledge_base/updates/axis-atlas/2025-02-update.md
     python -m credit_optimizer.ingestion.ingestion_pipeline ingest-all ./knowledge_base/
     python -m credit_optimizer.ingestion.ingestion_pipeline ingest-url https://bank.com/policy-update
 """
@@ -96,7 +96,10 @@ class IngestionPipeline:
         """Route document to correct collection based on document_type metadata."""
         doc_type = metadata.get("document_type", "card_facts")
         mapping = {
+            "card_profile": "card_facts",
             "base_rewards": "card_facts",
+            "optimization": "card_facts",
+            "reference": "card_facts",
             "policy_update": "card_updates",
             "milestone": "card_milestones",
             "limited_offer": "merchant_offers",

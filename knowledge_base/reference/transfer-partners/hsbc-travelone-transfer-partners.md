@@ -1,3 +1,11 @@
+---
+document_type: reference
+reference_type: transfer_partners
+title: HSBC TravelOne — Transfer Partner Network
+related_card_id: hsbc_travelone
+source: https://www.hsbc.co.in/credit-cards/products/travelone/
+---
+
 # HSBC TravelOne Partner Blank Redemption Matrix
 
 This template gives each HSBC TravelOne transfer partner its own prefilled blank row so the matrix can be used directly for redemption analysis without manually adding partner names, transfer ratios, or transfer-time notes.[cite:31][cite:55] Current HSBC-linked and third-party sources indicate TravelOne has 20 transfer partners, comprising 15 airline programmes and 5 hotel programmes, with most ratios at 1:1 and exceptions such as AirAsia at 1:3, Turkish / United / Fortune Wings at 2:1, and Shangri-La Circle at 5:1.[cite:31][cite:55][cite:56]

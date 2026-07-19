@@ -2,7 +2,15 @@
 card_id: amex_platinum_travel
 card_name: American Express Platinum Travel Credit Card
 issuer: American Express India
-document_type: base_rewards
+category: travel
+fee_tier: tier_3
+document_type: card_profile
+joining_fee_inr: 5000
+annual_fee_inr: 5000
+fee_waiver_criteria: "No spend-based fee waiver; fee charged first year and second year onwards"
+reward_currency: Membership Rewards Points
+forex_markup: "Not verified from fetched sources; confirm from MITC"
+target_persona: "Milestone-driven traveller with ₹6L+ income who spends ₹4L–₹7L/year for Taj vouchers and travel bonuses"
 effective_date: 2026-05-14
 source: https://www.americanexpress.com/in/credit-cards/platinum-travel-credit-card/
 ---
@@ -97,3 +105,22 @@ This means any older documentation showing 15,000 points at INR1.9 lakhs or 25,0
 The current Amex pages provide reliable coverage of base earn rate, revised 2026 milestone bonuses, welcome benefit conditions, fee headline, lounge access, eligibility, exclusions, and broad redemption paths.[cite:1][page:2]
 However, they still do not fully expose the complete fee schedule, forex markup, finance charges, late payment charges, exhaustive lounge list, full airline and hotel transfer partner table, or a complete structured redemption matrix in the fetched content.[cite:1][page:2]
 For high-confidence training data, those missing fields should be supplemented from the MITC, rewards programme documentation, partner transfer pages, and linked benefit terms instead of inferred from marketing copy.[cite:1][page:2]
+
+## Shared References
+- Issuer profile: [American Express India](../../../reference/issuers/american-express-india.md)
+- Lounge program: [Priority Pass](../../../reference/lounge-programs/priority-pass.md)
+- Fee & GST rules: [India fee & GST reference](../../../reference/fee-gst-rules/india-fee-gst-rules.md)
+
+## Pros
+- Strong milestone bonuses (up to 40,000 MR points + ₹10,000 Taj voucher at ₹7L spend)
+- Membership Rewards points do not expire while card is active
+- 8 domestic lounge visits/year + complimentary Priority Pass membership
+
+## Cons
+- No accelerated base earn (1 point per ₹50 = ~0.7% base return)
+- No spend-based annual fee waiver
+- Lounge access still charges a usage fee under Priority Pass
+
+## Competitor Cards
+- HSBC TravelOne (travel, similar fee tier)
+- Axis Atlas, HDFC Regalia Gold (travel/rewards alternatives)

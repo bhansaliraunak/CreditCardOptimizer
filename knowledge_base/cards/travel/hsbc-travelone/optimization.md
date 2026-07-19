@@ -1,3 +1,13 @@
+---
+card_id: hsbc_travelone
+card_name: HSBC TravelOne Credit Card
+issuer: HSBC India
+category: travel
+document_type: optimization
+title: HSBC TravelOne — Optimization Use Cases
+source: https://www.hsbc.co.in/credit-cards/products/travelone/
+---
+
 # HSBC TravelOne Optimization Use Cases
 
 This note highlights practical, policy-aware ways cardholders may try to maximize value from the HSBC TravelOne Credit Card based on HSBC’s published earn structure, exclusions, milestone rules, and benefits.[cite:2][cite:9][cite:25] It avoids suggesting prohibited, abusive, or terms-violating behavior; each use case assumes genuine personal or business spending that is otherwise allowed by HSBC.[cite:9][cite:25]

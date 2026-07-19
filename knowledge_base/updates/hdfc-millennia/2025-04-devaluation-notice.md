@@ -3,7 +3,7 @@ card_id: hdfc_millennia
 document_type: policy_update
 update_type: devaluation
 effective_date: 2025-04-01
-supersedes: 2024-01-base-rewards.md (partial — earn rates section)
+supersedes: cards/cashback-online-shopping/hdfc-millennia/profile.md (partial — earn rates section)
 source: https://www.hdfcbank.com/millennia-reward-update-2025
 severity: high
 ---
