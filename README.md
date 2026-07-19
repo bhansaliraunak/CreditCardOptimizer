@@ -67,11 +67,11 @@ cp .env.example .env
    ```bash
    # Install Ollama: https://ollama.com/download
    ollama serve  # Start Ollama
-   ollama pull llama2  # Download model
+   ollama pull 4skl/gemma4-e4b-mtp:latest  # Download model
    
    # Configure:
    echo "LLM_PROVIDER=ollama" >> .env
-   echo "OLLAMA_MODEL=llama2" >> .env
+   echo "OLLAMA_MODEL=4skl/gemma4-e4b-mtp:latest" >> .env
    ```
 
    **Option C: Anthropic Claude (Requires API Key)**

@@ -20,7 +20,7 @@ The system now validates card IDs extracted by the LLM against the actual knowle
 
 2. **Pull a model** (one-time setup):
    ```bash
-   ollama pull llama2
+   ollama pull 4skl/gemma4-e4b-mtp:latest
    # or
    ollama pull mistral
    # or
@@ -54,14 +54,14 @@ chmod +x run_with_ollama.sh
 ### Method 2: Manual Environment Setup
 ```bash
 export LLM_PROVIDER=ollama
-export OLLAMA_MODEL=llama2  # or mistral, llama3, etc.
+export OLLAMA_MODEL=4skl/gemma4-e4b-mtp:latest  # or mistral, llama3, etc.
 python test_with_ollama.py
 ```
 
 ### Method 3: Interactive CLI
 ```bash
 export LLM_PROVIDER=ollama
-export OLLAMA_MODEL=llama2
+export OLLAMA_MODEL=4skl/gemma4-e4b-mtp:latest
 python src/credit_optimizer/cli.py
 ```
 
@@ -76,7 +76,7 @@ ollama serve
 ### "Model not found"
 **Solution:** Pull the model first:
 ```bash
-ollama pull llama2
+ollama pull 4skl/gemma4-e4b-mtp:latest
 ```
 
 ### "Connection refused"
@@ -91,7 +91,7 @@ curl http://localhost:11434/api/tags
 
 ### Slow responses
 **Solution:** Ollama runs locally and speed depends on your hardware. For faster responses:
-- Use smaller models like `llama2:7b` instead of `llama2:13b`
+- Use a smaller model like `mistral` or `gemma:2b` instead of larger variants
 - Or use Anthropic Claude API instead (requires API key)
 
 ## Using Anthropic Claude Instead

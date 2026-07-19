@@ -25,7 +25,7 @@ class OllamaLLM(BaseLLM):
     Requires Ollama to be installed and running.
     """
     
-    def __init__(self, model: str = "llama2", base_url: str = "http://localhost:11434"):
+    def __init__(self, model: str = "4skl/gemma4-e4b-mtp:latest", base_url: str = "http://localhost:11434"):
         self.model = model
         self.base_url = base_url
     

@@ -2,7 +2,7 @@
 # Run the credit card optimizer with Ollama
 
 export LLM_PROVIDER=ollama
-export OLLAMA_MODEL=llama2
+export OLLAMA_MODEL=4skl/gemma4-e4b-mtp:latest
 export OLLAMA_URL=http://localhost:11434
 
 echo "Testing Ollama connection..."

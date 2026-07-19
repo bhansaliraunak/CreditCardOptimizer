@@ -58,7 +58,7 @@ LLM_MODEL=claude-sonnet-4-20250514
 
 # OR for Ollama (local)
 LLM_PROVIDER=ollama
-LLM_MODEL=llama2
+LLM_MODEL=4skl/gemma4-e4b-mtp:latest
 
 # Database paths
 CHROMA_PERSIST_DIR=./chroma_store

@@ -34,22 +34,24 @@ class VectorStore:
     
     def __init__(
         self,
-        persist_directory: str = "./chroma_store",
-        embedding_model: str = "all-MiniLM-L6-v2",
+        persist_directory: str | None = None,
+        embedding_model: str | None = None,
     ):
         """
         Initialize vector store.
-        
+
         Args:
-            persist_directory: Directory to persist ChromaDB data
-            embedding_model: Sentence transformer model name
+            persist_directory: Directory to persist ChromaDB data (defaults to settings)
+            embedding_model: Sentence transformer model name (defaults to settings)
         """
-        self.persist_directory = persist_directory
-        Path(persist_directory).mkdir(parents=True, exist_ok=True)
+        from ..config import settings as app_settings
+        self.persist_directory = persist_directory or app_settings.chroma_persist_dir
+        embedding_model = embedding_model or app_settings.embedding_model
+        Path(self.persist_directory).mkdir(parents=True, exist_ok=True)
         
         # Initialize ChromaDB client
         self.client = chromadb.PersistentClient(
-            path=persist_directory,
+            path=self.persist_directory,
             settings=Settings(
                 anonymized_telemetry=False,
                 allow_reset=True,

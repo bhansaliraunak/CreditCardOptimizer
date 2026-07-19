@@ -73,8 +73,8 @@ Ollama runs a real LLM locally on your machine. This provides better quality res
 
 3. **Pull a model** (in a new terminal):
    ```bash
-   # Recommended: Llama 2 (7B parameters, ~4GB)
-   ollama pull llama2
+   # Pull the configured model
+   ollama pull 4skl/gemma4-e4b-mtp:latest
    
    # Or try other models:
    ollama pull mistral      # Mistral 7B
@@ -86,13 +86,13 @@ Ollama runs a real LLM locally on your machine. This provides better quality res
    ```bash
    # Set environment variables
    export LLM_PROVIDER=ollama
-   export OLLAMA_MODEL=llama2
+   export OLLAMA_MODEL=4skl/gemma4-e4b-mtp:latest
    export OLLAMA_BASE_URL=http://localhost:11434
    
    # Or create a .env file:
    cat > .env << EOF
    LLM_PROVIDER=ollama
-   OLLAMA_MODEL=llama2
+   OLLAMA_MODEL=4skl/gemma4-e4b-mtp:latest
    OLLAMA_BASE_URL=http://localhost:11434
    EOF
    ```
@@ -123,7 +123,7 @@ Ollama runs a real LLM locally on your machine. This provides better quality res
 - Modern CPU (GPU optional but faster)
 
 **Recommended Models:**
-- `llama2` - Good balance of quality and speed
+- `4skl/gemma4-e4b-mtp:latest` - Good balance of quality and speed
 - `mistral` - Faster, still high quality
 - `llama3` - Latest, best quality (larger)
 
@@ -181,7 +181,7 @@ For production use with the highest quality responses, use Anthropic Claude.
 - **Solution:** Make sure Ollama is running: `ollama serve`
 
 **Problem:** Model not found
-- **Solution:** Pull the model first: `ollama pull llama2`
+- **Solution:** Pull the model first: `ollama pull 4skl/gemma4-e4b-mtp:latest`
 
 **Problem:** Slow responses
 - **Solution:** Try a smaller model like `mistral` or add more RAM
@@ -219,7 +219,7 @@ python3 -m credit_optimizer.cli
 ## Recommendations
 
 - **For Testing/Development:** Start with Mock LLM, then upgrade to Ollama
-- **For Personal Use:** Use Ollama with `llama2` or `mistral`
+- **For Personal Use:** Use Ollama with `4skl/gemma4-e4b-mtp:latest` or `mistral`
 - **For Production:** Use Anthropic Claude for best quality
 - **For Privacy:** Use Mock LLM or Ollama (both run locally)
 
