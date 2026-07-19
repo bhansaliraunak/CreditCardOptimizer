@@ -30,6 +30,7 @@ from ..explanation.generator import GroundedExplanationGenerator
 from ..vector_store import VectorStore
 from ..registry.store import RegistryStore
 from ..llm import get_llm
+from ..config import settings
 import structlog
 
 log = structlog.get_logger()
@@ -56,7 +57,7 @@ class ReasoningEngine:
         # Initialize dependencies
         self._store = VectorStore()
         self._registry = RegistryStore()
-        self._llm = get_llm()  # Auto-detect from environment
+        self._llm = get_llm(settings.llm_provider)
         
         # Initialize components with dependencies
         self._retriever = RetrievalEngine(
@@ -101,7 +102,7 @@ class ReasoningEngine:
                 card_ids=[card_id],
                 collections=["card_facts", "card_updates", "card_milestones", "merchant_offers"],
                 include_expired=True,  # Don't filter by expiry date for now
-                min_similarity=0.3,  # Lower threshold for better recall
+                min_similarity=settings.retrieval_min_relevance,
             )
             result = self._retriever.retrieve(query_obj)
             if not result.primary_chunks:
@@ -199,6 +200,8 @@ class ReasoningEngine:
     def _build_retrieval_query(self, intent, session) -> str:
         """Build a targeted retrieval query from intent + spend pattern."""
         query_parts = [intent.raw_query]
+        # Always include core fact terms so fees/earn-rates/redemption chunks are retrieved
+        query_parts.append("earn rates annual fee redemption reward points")
         if session.profile.spend_patterns:
             top_cats = sorted(session.profile.spend_patterns, key=lambda p: p.monthly_amount_inr, reverse=True)[:3]
             query_parts.append(f"reward rates for {', '.join(p.category for p in top_cats)}")

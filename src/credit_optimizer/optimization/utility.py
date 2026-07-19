@@ -92,16 +92,19 @@ class RetrievalBasedUtilityCalculator:
             annual_value = 0.0
             
             for spend_pattern in profile.spend_patterns:
-                # Find matching earn rate
+                # Find best matching earn rate for this spend category
                 matching_rate = None
                 for earn_rate in facts.earn_rates:
                     if spend_pattern.category.lower() in earn_rate.category.lower():
-                        matching_rate = earn_rate
-                        break
-                
+                        if matching_rate is None or earn_rate.points_per_100_inr > matching_rate.points_per_100_inr:
+                            matching_rate = earn_rate
+
                 if not matching_rate and facts.earn_rates:
-                    # Use base rate if no specific match
-                    matching_rate = facts.earn_rates[-1]
+                    # Use the best base/general rate if no category match
+                    general_rates = [r for r in facts.earn_rates if any(
+                        kw in r.category.lower() for kw in ("all", "other", "base", "general")
+                    )]
+                    matching_rate = min(general_rates, key=lambda r: r.points_per_100_inr) if general_rates else min(facts.earn_rates, key=lambda r: r.points_per_100_inr)
                 
                 if matching_rate:
                     # Calculate annual points

@@ -65,8 +65,13 @@ class FactExtractor:
         """
         Extract structured card facts from retrieved chunks.
         """
-        context = retrieval_result.as_context_string()
-        prompt = f"Card ID: {card_id}\n\nRetrieved documentation:\n\n{context}\n\nExtract all facts:"
+        # Cap to top 6 chunks to keep context focused for the LLM
+        capped_result = retrieval_result.model_copy(
+            update={"primary_chunks": retrieval_result.primary_chunks[:6]}
+        )
+        context = capped_result.as_context_string()
+        # Include card_id in prompt so model always has a name fallback
+        prompt = f"Card ID: {card_id}\nCard name (use this if not found in text): {card_id.replace('_', ' ').title()}\n\nRetrieved documentation:\n\n{context}\n\nExtract all facts. The card_name field is REQUIRED — use the card name from the documentation or the hint above."
 
         raw = await self._llm.generate(
             system=EXTRACTION_SYSTEM_PROMPT,
@@ -92,7 +97,7 @@ class FactExtractor:
 
         return ExtractedCardFacts(
             card_id=card_id,
-            card_name=data.get("card_name", card_id),
+            card_name=data.get("card_name") or card_id,
             earn_rates=[
                 EarnRate(
                     card_id=card_id,
@@ -107,28 +112,28 @@ class FactExtractor:
             redemption_values=[
                 RedemptionValue(
                     card_id=card_id,
-                    path_id=str(r.get("path_id", f"path_{i}")),
-                    path_description=str(r.get("path_description", "")),
+                    path_id=r.get("path_id") or f"path_{i}",
+                    path_description=r.get("path_description") or "",
                     value_per_point_inr=float(r["value_per_point_inr"]) if r.get("value_per_point_inr") is not None else 0.0,
                     minimum_points=int(r.get("minimum_points") or 0),
-                    conditions=[str(c) for c in r.get("conditions", [])],
+                    conditions=[str(c) for c in (r.get("conditions") or [])],
                     effective_date=freshest_date,
                     source_chunk_id=chunk_ids[0] if chunk_ids else "",
                 )
-                for i, r in enumerate(data.get("redemption_values", []))
+                for i, r in enumerate(data.get("redemption_values") or [])
             ],
             milestones=[
                 MilestoneRule(
                     card_id=card_id,
-                    milestone_id=m.get("milestone_id", f"milestone_{i}"),
-                    threshold_inr=m["threshold_inr"],
-                    benefit_description=m.get("benefit_description", ""),
+                    milestone_id=m.get("milestone_id") or f"milestone_{i}",
+                    threshold_inr=int(m.get("threshold_inr") or 0),
+                    benefit_description=m.get("benefit_description") or "",
                     benefit_value_inr=m.get("benefit_value_inr") or 0,
-                    resets=str(m.get("resets", "annual")) if m.get("resets") is not None else "annual",
+                    resets=m.get("resets") or "annual",
                     effective_date=freshest_date,
                     source_chunk_id=chunk_ids[0] if chunk_ids else "",
                 )
-                for i, m in enumerate(data.get("milestones", []))
+                for i, m in enumerate(data.get("milestones") or [])
             ],
             exclusions=[
                 RewardExclusion(

@@ -2,11 +2,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from pathlib import Path
 from typing import Optional
 
-class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="allow")
+# Always resolve .env relative to the repo root, regardless of working directory
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
 
-    # LLM Provider: "anthropic", "ollama", or "mock"
-    llm_provider: str = "mock"  # Default to mock for testing without API key
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=str(_ENV_FILE), extra="allow")
+
+    # LLM Provider: "anthropic" or "ollama"
+    llm_provider: str = "ollama"
     
     # Anthropic settings (only needed if llm_provider="anthropic")
     anthropic_api_key: Optional[str] = None
@@ -23,7 +26,7 @@ class Settings(BaseSettings):
 
     # Retrieval
     retrieval_top_k: int = 8          # Chunks per query
-    retrieval_min_relevance: float = 0.45  # Cosine similarity threshold
+    retrieval_min_relevance: float = 0.20  # Cosine similarity threshold
 
     # Knowledge base
     knowledge_base_dir: str = "./knowledge_base"

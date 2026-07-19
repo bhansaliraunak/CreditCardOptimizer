@@ -96,7 +96,7 @@ class GroundedExplanationGenerator:
         explanation = await self._llm.generate(
             system=EXPLANATION_SYSTEM_PROMPT,
             prompt=context,
-            max_tokens=500,
+            max_tokens=1000,
         )
         explanation = explanation.strip()
         

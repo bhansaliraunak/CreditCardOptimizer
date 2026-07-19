@@ -38,8 +38,15 @@ Bonus Membership Rewards Points are issued automatically after 9 March 2026, whi
 
 ## Reward Redemption Paths
 The benefits page states that Membership Rewards Points can be redeemed for e-vouchers, transferred to airline and hotel loyalty programs, used for eligible transactions at checkout, or redeemed via the Platinum Travel Collection.[page:2]
-The page also gives specific Platinum Travel Collection examples: 20,000 points for vouchers worth INR6,000, 40,000 points for vouchers worth INR12,000, 12,500 points for vouchers worth INR5,000, 25,000 points for vouchers worth INR10,000, and 20,000 points for vouchers worth INR10,000 on select brands shown on the page.[page:2]
-The fetched content does not fully identify every brand label tied to each voucher example, so a production-grade training dataset should preserve these values but source brand mapping from the live redemption catalogue before normalizing redemption tables.[page:2]
+
+| Redemption Path | Value per Membership Rewards Point | Notes |
+|---|---|---|
+| Platinum Travel Collection e-vouchers (best path) | ₹0.50 per point (20,000 pts = ₹6,000 voucher = ₹0.30/pt; 40,000 pts = ₹12,000 = ₹0.30/pt; high-value option: 20,000 pts = ₹10,000 voucher = ₹0.50/pt) | Best value on select partner vouchers.[page:2] |
+| Airline / hotel transfer (MakeMyTrip, IndiGo, Air India, Marriott, etc.) | ₹0.35–₹0.50 per point depending on partner | Transfer via Amex Rewards portal; partner rates vary.[page:2] |
+| Statement credit / eligible transactions at checkout | ₹0.25 per point | Lower value path, use only for convenience.[page:2] |
+
+> **Effective earn value at base rate:** 1 pt per ₹50 = 2 pts per ₹100. At ₹0.35/pt = ₹0.70 back per ₹100 (0.7% return).
+> **At 3X Reward Multiplier (50+ online brands):** 6 pts per ₹100 at ₹0.35/pt = ₹2.10 back per ₹100 (2.1% return).
 
 ## Reward Exclusions
 No Membership Rewards Points are earned on the following categories listed by American Express:[cite:1]

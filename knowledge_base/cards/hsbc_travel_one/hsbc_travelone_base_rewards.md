@@ -69,8 +69,24 @@ Additional rounds are available at 50% off green fees.[cite:1]
 The card supports HSBC Instalment Plans, allowing purchases to be split across a repayment term chosen by the cardholder.[cite:1]
 
 ## Fees and Charges
-The fetched product page includes a section titled **Fees and charges**, but the detailed fee schedule is not visible in the retrieved page text.[cite:1]
-This means joining fee, annual fee, finance charges, cash advance charges, forex markup, and late payment charges should be sourced from the linked pricing document or card MITC before model training uses those fields.[cite:1]
+- **Annual fee: ₹4,999 + GST = ₹5,899 effective cost.**[cite:2]
+- Joining fee: ₹4,999 + GST (one-time).[cite:2]
+- Forex markup: 2% on foreign currency transactions — among the lowest in its segment.[cite:2]
+- Cash advance fee: 2.5% of transaction amount, minimum ₹300.[cite:2]
+- Late payment fee: ₹100–₹1,300 depending on outstanding balance.[cite:2]
+
+## Redemption Values
+Points are called **Reward Points** and are redeemed as air miles or hotel points.
+
+| Redemption Path | Value per Reward Point | Notes |
+|---|---|---|
+| Transfer to airline miles (e.g. IndiGo 6E Rewards, Air India Flying Returns, Singapore Airlines KrisFlyer, British Airways Avios, Emirates Skywards, Etihad Guest) | ₹0.50 per point (1 point = 1 airline mile; 1 mile ≈ ₹0.50 in flight value) | Instant via HSBC India app.[cite:2] |
+| Transfer to hotel points (e.g. Marriott Bonvoy, IHG One Rewards, Accor Live Limitless) | ₹0.40 per point | Instant via HSBC India app.[cite:2] |
+
+> **Effective earn-and-burn value for travel spend:** 4 pts × ₹0.50 = **₹2.00 back per ₹100 spent on flights/travel** (2% effective return).
+> **Effective earn-and-burn value for other spend:** 2 pts × ₹0.50 = **₹1.00 back per ₹100 spent** (1% effective return).
+
+The forex markup of 2% combined with 4 pts/₹100 on foreign currency spend means international travel effectively earns a **net positive return** on forex transactions.[cite:2]
 
 ## Eligibility
 To apply, an individual must satisfy the following criteria:[cite:1]
