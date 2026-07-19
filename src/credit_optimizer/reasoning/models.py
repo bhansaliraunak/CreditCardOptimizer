@@ -19,6 +19,9 @@ class QueryType(str, Enum):
     REDEMPTION = "redemption"
     DEVALUATION_IMPACT = "devaluation_impact"
     GENERAL_STRATEGY = "general_strategy"
+    # Generic "best card?" / "which card should I get?" request that must be
+    # met with clarifying questions before any specific recommendation.
+    BROAD_RECOMMENDATION = "broad_recommendation"
     UNKNOWN = "unknown"
 
 
@@ -242,6 +245,16 @@ class ReasoningResult(BaseModel):
     disambiguation_options: List[str] = Field(
         default_factory=list,
         description="Options for user to clarify"
+    )
+
+    # Clarifying questions (for broad recommendation queries)
+    clarifying_questions_needed: bool = Field(
+        default=False,
+        description="Whether broad-query clarifying questions must be asked first"
+    )
+    clarifying_questions: List[str] = Field(
+        default_factory=list,
+        description="Profiling questions to ask before recommending"
     )
     
     # Error information (if success=False)
