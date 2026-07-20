@@ -79,4 +79,37 @@ class VectorStore:
         all_meta = col.get(include=["metadatas"])["metadatas"]
         return list({m.get("card_id") for m in all_meta if m.get("card_id")})
 
+    def get_source_content_hash(self, where: dict) -> str | None:
+        """
+        Return the stored ``content_hash`` for the first chunk matching ``where``,
+        searched across every collection. Used for content-based change
+        detection on re-ingest. Returns ``None`` if the source is not present.
+        """
+        for name in COLLECTIONS:
+            col = self._client.get_collection(name)
+            res = col.get(where=where, include=["metadatas"], limit=1)
+            metas = res.get("metadatas") or []
+            if metas:
+                return metas[0].get("content_hash")
+        return None
+
+    def delete_by_source(self, where: dict) -> int:
+        """
+        Delete every chunk matching ``where`` across all collections.
+
+        A source's sections may route to several collections (e.g. a profile's
+        milestone section lands in ``card_milestones``), so all collections are
+        scanned. Deleting before re-insert prevents stale/orphaned chunks when a
+        re-ingested document drops or shrinks sections. Returns total deleted.
+        """
+        total = 0
+        for name in COLLECTIONS:
+            col = self._client.get_collection(name)
+            res = col.get(where=where, include=[])
+            ids = res.get("ids") or []
+            if ids:
+                col.delete(ids=ids)
+                total += len(ids)
+        return total
+
 # Made with Bob

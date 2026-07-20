@@ -356,6 +356,7 @@ class RetrievalEngine:
                 source_url=metadata.get("source_url", ""),
                 authority_tier=authority_tier,
                 topic_primary=metadata.get("topic_primary", "unknown"),
+                section_type=metadata.get("section_type", ""),
                 effective_date=effective_date_str,
                 last_verified=metadata.get("last_verified", "1970-01-01"),
                 metadata=metadata,
@@ -430,22 +431,32 @@ class RetrievalEngine:
     ) -> Tuple[List[RetrievedChunk], List[RetrievedChunk], List[ConflictInfo]]:
         """
         Step 6: Detect conflicts between sources.
-        
-        For each (card_id, topic_primary) pair, if multiple chunks exist
+
+        For each (card_id, section_type) pair, if multiple chunks exist
         from different authority tiers, mark as conflict and move
         lower-authority chunks to context set.
-        
+
+        Grouping is keyed on the per-chunk ``section_type`` written during
+        ingestion. Previously this used ``topic_primary``, which the ingestion
+        path never populated — so every chunk carried the same null/"unknown"
+        value and all of a card's chunks collapsed into a single group. That
+        made unrelated sections look like conflicts and could demote a newer
+        update in favour of an older, higher-authority chunk from a different
+        topic. Falling back to ``topic_primary`` keeps behaviour sane for any
+        chunk that predates section tagging.
+
         Args:
             chunks: Deduplicated chunks
-            
+
         Returns:
             Tuple of (primary chunks, context chunks, conflict info list)
         """
-        # Group chunks by (card_id, topic_primary)
+        # Group chunks by (card_id, section_type)
         groups: Dict[Tuple[str, str], List[RetrievedChunk]] = defaultdict(list)
-        
+
         for chunk in chunks:
-            key = (chunk.card_id, chunk.topic_primary)
+            section = chunk.section_type or chunk.topic_primary
+            key = (chunk.card_id, section)
             groups[key].append(chunk)
         
         primary_chunks = []
