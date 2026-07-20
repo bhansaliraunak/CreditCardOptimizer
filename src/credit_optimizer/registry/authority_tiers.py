@@ -174,6 +174,58 @@ def get_authority_tier_for_source_type(source_type: str) -> AuthorityTier:
     raise ValueError(f"Unknown source type: {source_type}")
 
 
+def infer_authority_tier(
+    document_type: str,
+    source: str = "",
+    reference_type: str = "",
+) -> int:
+    """
+    Infer the authority tier for a knowledge-base document from its front matter.
+
+    The lightweight ingestion path (DocumentParser -> SemanticChunker) does not
+    attach provenance metadata, so without this the retriever falls back to the
+    lowest tier (6) for every chunk and authority-aware ranking collapses. This
+    maps a document's type/source to the canonical AuthorityTier scheme so that
+    official issuer content outranks derived analysis.
+
+    Args:
+        document_type: The document_type front-matter field.
+        source: The source URL front-matter field (used to distinguish an
+            authoritative MITC/T&C PDF from a marketing product page).
+        reference_type: The reference_type field for reference documents.
+
+    Returns:
+        An integer authority tier (1 = highest authority, 6 = lowest).
+    """
+    dt = (document_type or "").strip().lower()
+    src = (source or "").strip().lower()
+
+    if dt in ("card_profile", "base_rewards", "base_policy"):
+        # An official MITC / T&C / tariff PDF is the most authoritative source.
+        if src.endswith(".pdf") and any(
+            marker in src for marker in ("mitc", "terms", "tariff", "tnc")
+        ):
+            return int(AuthorityTier.MITC_PDF)
+        # Otherwise treat as an official issuer product page.
+        return int(AuthorityTier.OFFICIAL_PRODUCT_PAGE)
+
+    if dt in ("policy_update", "press_release"):
+        return int(AuthorityTier.PRESS_RELEASE)
+
+    if dt == "limited_offer":
+        return int(AuthorityTier.OFFICIAL_PRODUCT_PAGE)
+
+    if dt == "reference":
+        return int(AuthorityTier.ESTABLISHED_JOURNALISM)
+
+    if dt == "optimization":
+        # Derived, analyst-style guidance — not issuer-authoritative.
+        return int(AuthorityTier.COMMUNITY)
+
+    # Unknown / unverified content.
+    return int(AuthorityTier.COMMUNITY)
+
+
 def get_check_frequency(authority_tier: AuthorityTier) -> int:
     """
     Get the recommended check frequency in days for an authority tier.

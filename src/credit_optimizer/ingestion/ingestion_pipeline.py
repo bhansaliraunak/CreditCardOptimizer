@@ -20,6 +20,7 @@ from .parser import DocumentParser
 from .chunker import SemanticChunker
 from .embedder import Embedder
 from ..vector_store.store import VectorStore
+from ..registry.authority_tiers import infer_authority_tier
 import structlog
 
 log = structlog.get_logger()
@@ -42,6 +43,7 @@ class IngestionPipeline:
         log.info("ingesting_document", path=str(path))
 
         text, metadata = self._parser.parse(path)
+        self._enrich_authority(metadata)
         chunks = self._chunker.chunk(text, metadata)
 
         if not chunks:
@@ -79,6 +81,7 @@ class IngestionPipeline:
         return results
 
     def _ingest_text(self, text: str, metadata: dict) -> int:
+        self._enrich_authority(metadata)
         chunks = self._chunker.chunk(text, metadata)
         texts = [c.text for c in chunks]
         embeddings = self._embedder.embed_batch(texts)
@@ -91,6 +94,20 @@ class IngestionPipeline:
             metadatas=[c.metadata for c in chunks],
         )
         return len(chunks)
+
+    def _enrich_authority(self, metadata: dict) -> None:
+        """
+        Attach an ``authority_tier`` to document metadata so downstream
+        authority-aware ranking can differentiate sources. Skips inference if a
+        tier was already provided (e.g. in front matter).
+        """
+        if metadata.get("authority_tier") is not None:
+            return
+        metadata["authority_tier"] = infer_authority_tier(
+            document_type=str(metadata.get("document_type", "")),
+            source=str(metadata.get("source", metadata.get("source_url", ""))),
+            reference_type=str(metadata.get("reference_type", "")),
+        )
 
     def _resolve_collection(self, metadata: dict) -> str:
         """Route document to correct collection based on document_type metadata."""
