@@ -9,6 +9,7 @@ Output is always clean unicode text.
 
 from pathlib import Path
 import requests
+import yaml
 from bs4 import BeautifulSoup
 from markdownify import markdownify
 import pypdf
@@ -74,18 +75,27 @@ class DocumentParser:
         return text, {"source_url": url}
 
     def _extract_frontmatter(self, content: str) -> dict:
-        """Extract YAML-style --- frontmatter into a dict."""
+        """
+        Extract YAML --- front matter into a dict.
+
+        Uses a real YAML parser so values that themselves contain colons
+        (e.g. ``source: https://bank.com/x``) are not truncated at the first
+        colon the way a naive ``key: value`` line splitter would.
+        """
         if not content.startswith("---"):
             return {}
         end = content.find("---", 3)
         if end == -1:
             return {}
         frontmatter_text = content[3:end].strip()
-        result = {}
-        for line in frontmatter_text.splitlines():
-            if ":" in line:
-                key, _, value = line.partition(":")
-                result[key.strip()] = value.strip()
-        return result
+        try:
+            parsed = yaml.safe_load(frontmatter_text)
+        except yaml.YAMLError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        # Normalize keys to strings; leave scalar values (int/float/date) as
+        # parsed by YAML so downstream numeric promotion can use them directly.
+        return {str(k): v for k, v in parsed.items()}
 
 # Made with Bob

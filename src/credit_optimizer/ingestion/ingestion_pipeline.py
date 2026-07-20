@@ -19,6 +19,8 @@ from pathlib import Path
 from .parser import DocumentParser
 from .chunker import SemanticChunker
 from .embedder import Embedder
+from .content_hasher import ContentHasher
+from .section_tagger import enrich_chunk_metadata, resolve_collection
 from ..vector_store.store import VectorStore
 from ..registry.authority_tiers import infer_authority_tier
 import structlog
@@ -33,6 +35,7 @@ class IngestionPipeline:
         self._chunker = SemanticChunker()
         self._embedder = Embedder()
         self._store = VectorStore()
+        self._hasher = ContentHasher()
 
     def ingest_file(self, path: str | Path) -> int:
         """
@@ -44,27 +47,13 @@ class IngestionPipeline:
 
         text, metadata = self._parser.parse(path)
         self._enrich_authority(metadata)
-        chunks = self._chunker.chunk(text, metadata)
-
-        if not chunks:
-            log.warning("no_chunks_produced", path=str(path))
-            return 0
-
-        texts = [c.text for c in chunks]
-        embeddings = self._embedder.embed_batch(texts)
-        ids = [c.chunk_id for c in chunks]
-        metas = [c.metadata for c in chunks]
-
-        collection = self._resolve_collection(metadata)
-        self._store.upsert(collection, ids=ids, embeddings=embeddings, texts=texts, metadatas=metas)
-
-        log.info("ingestion_complete", path=str(path), chunks=len(chunks), collection=collection)
-        return len(chunks)
+        return self._ingest_text(text, metadata)
 
     def ingest_url(self, url: str, extra_metadata: dict | None = None) -> int:
         text, metadata = self._parser.parse(url)
         if extra_metadata:
             metadata.update(extra_metadata)
+        self._enrich_authority(metadata)
         return self._ingest_text(text, metadata)
 
     def ingest_directory(self, directory: str | Path) -> dict:
@@ -81,19 +70,60 @@ class IngestionPipeline:
         return results
 
     def _ingest_text(self, text: str, metadata: dict) -> int:
-        self._enrich_authority(metadata)
         chunks = self._chunker.chunk(text, metadata)
-        texts = [c.text for c in chunks]
-        embeddings = self._embedder.embed_batch(texts)
-        collection = self._resolve_collection(metadata)
-        self._store.upsert(
-            collection,
-            ids=[c.chunk_id for c in chunks],
-            embeddings=embeddings,
-            texts=texts,
-            metadatas=[c.metadata for c in chunks],
-        )
-        return len(chunks)
+        if not chunks:
+            log.warning("no_chunks_produced", source=self._source_id(metadata))
+            return 0
+
+        # Content-based change detection: if the source is already stored with
+        # an identical content hash, nothing changed — skip re-ingestion.
+        content_hash = self._hasher.hash_content(text)
+        source_where = self._source_where(metadata)
+        if source_where is not None:
+            existing_hash = self._store.get_source_content_hash(source_where)
+            if existing_hash == content_hash:
+                log.info("source_unchanged", source=self._source_id(metadata), chunks=0)
+                return 0
+            # Delete stale chunks before re-inserting so removed/shrunk sections
+            # don't leave orphans behind.
+            if existing_hash is not None:
+                removed = self._store.delete_by_source(source_where)
+                log.info("stale_chunks_removed", source=self._source_id(metadata), removed=removed)
+
+        # Per-chunk metadata enrichment + per-section collection routing.
+        by_collection: dict[str, list] = {}
+        for chunk in chunks:
+            enrich_chunk_metadata(chunk.metadata, metadata, chunk.text)
+            chunk.metadata["content_hash"] = content_hash
+            collection = resolve_collection(chunk.metadata, metadata)
+            by_collection.setdefault(collection, []).append(chunk)
+
+        total = 0
+        for collection, group in by_collection.items():
+            texts = [c.text for c in group]
+            embeddings = self._embedder.embed_batch(texts)
+            self._store.upsert(
+                collection,
+                ids=[c.chunk_id for c in group],
+                embeddings=embeddings,
+                texts=texts,
+                metadatas=[c.metadata for c in group],
+            )
+            total += len(group)
+            log.info("chunks_stored", collection=collection, chunks=len(group))
+
+        return total
+
+    def _source_id(self, metadata: dict) -> str:
+        return str(metadata.get("source_path") or metadata.get("source_url") or "unknown")
+
+    def _source_where(self, metadata: dict) -> dict | None:
+        """Metadata filter that uniquely identifies a source document's chunks."""
+        if metadata.get("source_path"):
+            return {"source_path": str(metadata["source_path"])}
+        if metadata.get("source_url"):
+            return {"source_url": str(metadata["source_url"])}
+        return None
 
     def _enrich_authority(self, metadata: dict) -> None:
         """
@@ -108,22 +138,6 @@ class IngestionPipeline:
             source=str(metadata.get("source", metadata.get("source_url", ""))),
             reference_type=str(metadata.get("reference_type", "")),
         )
-
-    def _resolve_collection(self, metadata: dict) -> str:
-        """Route document to correct collection based on document_type metadata."""
-        doc_type = metadata.get("document_type", "card_facts")
-        mapping = {
-            "card_profile": "card_facts",
-            "base_rewards": "card_facts",
-            "optimization": "card_facts",
-            "reference": "card_facts",
-            "policy_update": "card_updates",
-            "milestone": "card_milestones",
-            "limited_offer": "merchant_offers",
-            "redemption": "redemption_paths",
-        }
-        return mapping.get(doc_type, "card_facts")
-
 
 def ingest_cli():
     """CLI entry point: `ingest <path-or-url>`"""

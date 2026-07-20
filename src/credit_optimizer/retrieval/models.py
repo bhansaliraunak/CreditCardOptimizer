@@ -124,6 +124,7 @@ class RetrievedChunk(BaseModel):
     source_url: str
     authority_tier: int
     topic_primary: str
+    section_type: str = ""
     effective_date: str
     last_verified: str
     
