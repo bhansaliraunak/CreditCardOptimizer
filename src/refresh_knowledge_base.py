@@ -13,7 +13,7 @@ Usage:
     python refresh_knowledge_base.py --card hdfc_millennia
 
     # Update specific file
-    python refresh_knowledge_base.py --file knowledge_base/cards/hdfc_millennia/2025-03-devaluation-notice.md
+    python refresh_knowledge_base.py --file knowledge_base/updates/hdfc-millennia/2025-04-devaluation-notice.md
 """
 
 import argparse
@@ -82,38 +82,71 @@ def full_refresh(knowledge_base_path: str = "./knowledge_base"):
     print("  2. Verify recommendations reflect updated data")
 
 
+def _card_slug(card_id: str) -> str:
+    """Folder slug (kebab-case) for a snake_case card_id."""
+    return card_id.replace("_", "-")
+
+
+def _find_card_dirs(kb_path: Path, card_id: str) -> list[Path]:
+    """
+    Locate every directory that holds files for a card under the
+    category-based hierarchy.
+
+    A card's canonical profile lives at ``cards/<category>/<slug>/`` and its
+    dated updates at ``updates/<slug>/``. We match on the folder slug derived
+    from the card_id so callers can pass the snake_case id (e.g.
+    ``hdfc_millennia``).
+    """
+    slug = _card_slug(card_id)
+    dirs: list[Path] = []
+    for parent in (kb_path / "cards", kb_path / "updates"):
+        if not parent.exists():
+            continue
+        dirs.extend(p for p in parent.rglob(slug) if p.is_dir())
+    return dirs
+
+
+def _list_card_slugs(kb_path: Path) -> list[str]:
+    """All card folder slugs discovered under ``cards/<category>/``."""
+    cards_dir = kb_path / "cards"
+    slugs = set()
+    if cards_dir.exists():
+        for profile in cards_dir.rglob("profile.md"):
+            slugs.add(profile.parent.name)
+    return sorted(slugs)
+
+
 def incremental_update(card_id: str, knowledge_base_path: str = "./knowledge_base"):
     """
     Update a specific card's information.
-    
+
     Args:
         card_id: Card identifier (e.g., 'hdfc_millennia')
         knowledge_base_path: Path to knowledge base directory
     """
     print(f"🔄 Updating card: {card_id}...")
     print()
-    
+
     pipeline = IngestionPipeline()
     kb_path = Path(knowledge_base_path)
-    card_dir = kb_path / "cards" / card_id
-    
-    if not card_dir.exists():
-        print(f"❌ Card directory not found: {card_dir}")
+    card_dirs = _find_card_dirs(kb_path, card_id)
+
+    if not card_dirs:
+        print(f"❌ No files found for card: {card_id}")
         print(f"Available cards:")
-        cards_dir = kb_path / "cards"
-        if cards_dir.exists():
-            for card_path in sorted(cards_dir.iterdir()):
-                if card_path.is_dir():
-                    print(f"  - {card_path.name}")
+        for slug in _list_card_slugs(kb_path):
+            print(f"  - {slug}")
         sys.exit(1)
-    
-    # Ingest all files for this card
-    results = pipeline.ingest_directory(card_dir)
-    
+
+    # Ingest all files for this card across cards/ and updates/
+    results = {}
+    for card_dir in card_dirs:
+        results.update(pipeline.ingest_directory(card_dir))
+
     total_chunks = sum(results.values())
     print(f"✅ Updated {card_id}: {total_chunks} chunks ingested")
     print()
-    
+
     # Show files processed
     for file_path, chunk_count in sorted(results.items()):
         print(f"  - {Path(file_path).name}: {chunk_count} chunks")
@@ -144,24 +177,30 @@ def update_single_file(file_path: str):
 
 
 def list_cards(knowledge_base_path: str = "./knowledge_base"):
-    """List all available cards in the knowledge base."""
+    """List all available cards in the knowledge base, grouped by category."""
     kb_path = Path(knowledge_base_path)
     cards_dir = kb_path / "cards"
-    
+
     if not cards_dir.exists():
         print(f"❌ Cards directory not found: {cards_dir}")
         sys.exit(1)
-    
-    print("📋 Available Cards:")
+
+    print("📋 Available Cards (by category):")
     print()
-    
-    for card_path in sorted(cards_dir.iterdir()):
-        if card_path.is_dir():
-            # Count files in card directory
-            md_files = list(card_path.glob("*.md"))
-            print(f"  📁 {card_path.name}")
-            for md_file in md_files:
-                print(f"     - {md_file.name}")
+
+    # cards/<category>/<slug>/<files>
+    for category_path in sorted(p for p in cards_dir.iterdir() if p.is_dir()):
+        card_folders = sorted(
+            p for p in category_path.iterdir()
+            if p.is_dir() and any(p.glob("*.md"))
+        )
+        if not card_folders:
+            continue
+        print(f"  🗂️  {category_path.name}")
+        for card_path in card_folders:
+            print(f"     📁 {card_path.name}")
+            for md_file in sorted(card_path.glob("*.md")):
+                print(f"        - {md_file.name}")
     print()
 
 
@@ -199,7 +238,7 @@ Examples:
   python refresh_knowledge_base.py --card hdfc_millennia
 
   # Update single file
-  python refresh_knowledge_base.py --file knowledge_base/cards/hdfc_millennia/2025-03-devaluation-notice.md
+  python refresh_knowledge_base.py --file knowledge_base/updates/hdfc-millennia/2025-04-devaluation-notice.md
 
   # List available cards
   python refresh_knowledge_base.py --list
