@@ -21,6 +21,7 @@ from .chunker import SemanticChunker
 from .embedder import Embedder
 from .content_hasher import ContentHasher
 from .section_tagger import enrich_chunk_metadata, resolve_collection
+from .contextual import contextualize_chunk_text
 from ..vector_store.store import VectorStore
 from ..registry.authority_tiers import infer_authority_tier
 import structlog
@@ -101,7 +102,11 @@ class IngestionPipeline:
         total = 0
         for collection, group in by_collection.items():
             texts = [c.text for c in group]
-            embeddings = self._embedder.embed_batch(texts)
+            # Embed the contextualized representation (heading + deterministic
+            # context sentence prepended) while storing the clean chunk text as
+            # the retrievable document.
+            embed_texts = [contextualize_chunk_text(c.text, c.metadata) for c in group]
+            embeddings = self._embedder.embed_batch(embed_texts)
             self._store.upsert(
                 collection,
                 ids=[c.chunk_id for c in group],
