@@ -2,9 +2,21 @@
 Retrieval Engine
 
 Authority-aware, conflict-detecting retrieval from the knowledge store.
-Implements the 8-step retrieval strategy from the architecture.
+
+Redesign changes (from RAG Pipeline Redesign spec):
+- Fix 8: Conflict detection replaced with date-based update-supersedes-fact
+  resolution. A card_update chunk always takes precedence over a card_fact
+  chunk for the same (card_id, section_type) if its effective_date is newer,
+  regardless of authority tier. The old logic was inverting this, demoting
+  fresh devaluation notices in favour of stale base facts.
+- Fix 9: Query-type-aware routing using lightweight deterministic heuristics
+  (comparison / eligibility / feature-specific / general recommendation).
+- Fix 10: Comparison queries are decomposed into independent per-card
+  sub-queries, each retrieved with a card_id filter, then merged into a
+  tagged context before the LLM sees it.
 """
 
+import re
 from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
@@ -21,52 +33,180 @@ from .models import (
 
 logger = structlog.get_logger(__name__)
 
+# ---------------------------------------------------------------------------
+# Query-type detection  (Fix 9)
+# ---------------------------------------------------------------------------
+
+_COMPARISON_KEYWORDS = re.compile(
+    r"\b(vs\.?|versus|compare|comparison|or|between)\b", re.IGNORECASE
+)
+_ELIGIBILITY_KEYWORDS = re.compile(
+    r"\b(eligible|eligib|salary|income|lpa|lakhs? per annum|per month|age|self.employed)\b",
+    re.IGNORECASE,
+)
+_FEATURE_KEYWORDS = re.compile(
+    r"\b(lounge|reward rate|forex|movie|cashback|earn rate|milestone|annual fee|best|highest|most|which card)\b",
+    re.IGNORECASE,
+)
+
+# A very lightweight card-name gazetteer — extend as the corpus grows.
+_CARD_NAMES = [
+    "infinia", "regalia", "millennia", "diners", "axis atlas", "axis ace",
+    "amex platinum", "amex gold", "hsbc travelone", "travelone",
+    "sbi simplycash", "sbi elite", "icici amazon", "amazon pay",
+    "flipkart axis", "swiggy hdfc", "zomato rbl",
+]
+
+
+def _detect_query_type(query_text: str) -> str:
+    """
+    Classify query into one of four types using deterministic heuristics.
+
+    Returns: "comparison" | "eligibility" | "feature" | "general"
+    """
+    text_lower = query_text.lower()
+
+    # Count distinct card-name mentions for comparison detection
+    card_hits = sum(1 for name in _CARD_NAMES if name in text_lower)
+
+    if card_hits >= 2 and _COMPARISON_KEYWORDS.search(query_text):
+        return "comparison"
+    if _ELIGIBILITY_KEYWORDS.search(query_text):
+        return "eligibility"
+    if _FEATURE_KEYWORDS.search(query_text) and card_hits == 0:
+        return "feature"
+    return "general"
+
+
+def _extract_card_names(query_text: str) -> list[str]:
+    """Return card slugs mentioned in the query (best-effort)."""
+    text_lower = query_text.lower()
+    return [name for name in _CARD_NAMES if name in text_lower]
+
+
+# ---------------------------------------------------------------------------
+# Conflict resolution  (Fix 8)
+# ---------------------------------------------------------------------------
+
+def resolve_conflicts(
+    chunks: List[RetrievedChunk],
+) -> Tuple[List[RetrievedChunk], List[RetrievedChunk], List[ConflictInfo]]:
+    """
+    Fix 8: Update-supersedes-fact conflict resolution.
+
+    Groups chunks by (card_id, section_type). When a group contains both
+    card_update and card_fact content layers, the newest card_update always
+    wins regardless of authority tier. This is a domain rule — devaluation
+    notices exist specifically to override stale base facts.
+
+    The old authority-tier-based logic was demoting fresh updates because
+    card_update documents tend to have higher tier numbers (lower authority)
+    than official card_profile documents.
+
+    Returns:
+        (primary_chunks, context_chunks, conflict_list)
+        Superseded card_fact chunks are moved to context with is_superseded=True
+        so the LLM still has access to them but knows they are stale.
+    """
+    # Group by (card_id, section_type); fall back to topic_primary for chunks
+    # that predate the section_type field.
+    groups: Dict[Tuple[str, str], List[RetrievedChunk]] = defaultdict(list)
+    for chunk in chunks:
+        section_key = chunk.section_type or chunk.topic_primary or "unknown"
+        key = (chunk.card_id, section_key)
+        groups[key].append(chunk)
+
+    primary_chunks: List[RetrievedChunk] = []
+    context_chunks: List[RetrievedChunk] = []
+    conflicts: List[ConflictInfo] = []
+
+    for (card_id, section), group in groups.items():
+        if len(group) == 1:
+            primary_chunks.append(group[0])
+            continue
+
+        updates = [c for c in group if c.content_layer == "card_update"]
+        facts = [c for c in group if c.content_layer != "card_update"]
+
+        if updates:
+            # Newest update wins
+            newest_update = max(
+                updates,
+                key=lambda c: c.effective_date or "1970-01-01",
+            )
+            primary_chunks.append(newest_update)
+
+            # All other updates and all facts are context-only and superseded
+            for chunk in group:
+                if chunk.chunk_id == newest_update.chunk_id:
+                    continue
+                chunk.is_superseded = True
+                context_chunks.append(chunk)
+                conflicts.append(ConflictInfo(
+                    card_id=card_id,
+                    topic=section,
+                    primary_chunk_id=newest_update.chunk_id,
+                    primary_authority=newest_update.authority_tier,
+                    conflicting_chunk_id=chunk.chunk_id,
+                    conflicting_authority=chunk.authority_tier,
+                    description=(
+                        f"Update supersedes fact on {card_id}/{section}: "
+                        f"update effective {newest_update.effective_date} "
+                        f"overrides chunk from {chunk.effective_date}"
+                    ),
+                ))
+        else:
+            # No updates — keep the highest-authority chunk as primary
+            group_sorted = sorted(group, key=lambda c: c.authority_tier)
+            primary_chunks.append(group_sorted[0])
+            for chunk in group_sorted[1:]:
+                primary_chunks.append(chunk)  # Complementary facts, not conflicts
+
+    return primary_chunks, context_chunks, conflicts
+
+
+# ---------------------------------------------------------------------------
+# Retrieval Engine
+# ---------------------------------------------------------------------------
 
 class RetrievalEngine:
     """
     Authority-aware retrieval engine.
-    
+
     Implements multi-collection search with composite ranking,
-    conflict detection, and completeness scoring.
+    update-supersedes-fact conflict resolution, query-type routing,
+    and comparison query decomposition.
     """
-    
+
     def __init__(
         self,
         vector_store: VectorStore,
         registry_store: RegistryStore,
     ):
-        """
-        Initialize retrieval engine.
-        
-        Args:
-            vector_store: Vector store for semantic search
-            registry_store: Registry store for card metadata
-        """
         self.vector_store = vector_store
         self.registry_store = registry_store
-        
         logger.info("retrieval_engine_initialized")
-    
+
+    # ------------------------------------------------------------------
+    # Public entry point
+    # ------------------------------------------------------------------
+
     def retrieve(self, query: RetrievalQuery) -> RetrievalResult:
         """
         Execute complete retrieval pipeline.
-        
-        Implements the 8-step retrieval strategy:
-        1. Query formulation (done by caller)
-        2. Multi-collection retrieval
+
+        Fix 9: Routes query through type-aware dispatch before retrieval.
+        Fix 10: Comparison queries are decomposed into per-card sub-queries.
+
+        Steps:
+        1. Detect query type (comparison / eligibility / feature / general)
+        2. Multi-collection retrieval (with comparison decomposition if needed)
         3. Relevance filtering
-        4. Authority-aware ranking
+        4. Composite ranking
         5. Deduplication
-        6. Conflict detection
+        6. Update-supersedes-fact conflict resolution  (Fix 8)
         7. Completeness scoring
-        8. Final selection
-        
-        Args:
-            query: Retrieval query specification
-            
-        Returns:
-            Complete retrieval result with primary/context chunks,
-            conflicts, and completeness metadata
+        8. Final top-k selection
         """
         logger.info(
             "retrieval_started",
@@ -74,76 +214,43 @@ class RetrievalEngine:
             collections=query.collections,
             top_k=query.top_k,
         )
-        
-        # Step 2: Multi-collection retrieval
+
+        # Fix 9: detect query type
+        query_type = _detect_query_type(query.query_text)
+        logger.debug("query_type_detected", query_type=query_type)
+
+        # Fix 10: comparison decomposition
+        if query_type == "comparison":
+            return self._retrieve_comparison(query)
+
+        # Standard single-path retrieval
         raw_chunks = self._multi_collection_retrieval(query)
         total_retrieved = len(raw_chunks)
-        
-        logger.debug(
-            "multi_collection_retrieval_complete",
-            total_chunks=total_retrieved,
+
+        filtered_chunks = self._relevance_filtering(
+            raw_chunks, query.min_similarity, query.include_expired
         )
-        
-        # Step 3: Relevance filtering
-        filtered_chunks = self._relevance_filtering(raw_chunks, query.min_similarity)
         total_filtered = total_retrieved - len(filtered_chunks)
-        
-        logger.debug(
-            "relevance_filtering_complete",
-            kept=len(filtered_chunks),
-            filtered=total_filtered,
-        )
-        
-        # Step 4: Authority-aware ranking
+
         ranked_chunks = self._authority_aware_ranking(
             filtered_chunks,
             query.semantic_weight,
             query.authority_weight,
             query.recency_weight,
         )
-        
-        logger.debug("authority_ranking_complete", chunks=len(ranked_chunks))
-        
-        # Step 5: Deduplication
+
         deduplicated_chunks, total_deduplicated = self._deduplication(ranked_chunks)
-        
-        logger.debug(
-            "deduplication_complete",
-            kept=len(deduplicated_chunks),
-            removed=total_deduplicated,
-        )
-        
-        # Step 6: Conflict detection
-        primary_chunks, context_chunks, conflicts = self._conflict_detection(
-            deduplicated_chunks
-        )
-        
-        logger.debug(
-            "conflict_detection_complete",
-            primary=len(primary_chunks),
-            context=len(context_chunks),
-            conflicts=len(conflicts),
-        )
-        
-        # Step 7: Completeness scoring
+
+        # Fix 8: date-based conflict resolution
+        primary_chunks, context_chunks, conflicts = resolve_conflicts(deduplicated_chunks)
+
         completeness_score, missing_dimensions = self._completeness_scoring(
-            primary_chunks,
-            query.card_ids,
+            primary_chunks, query.card_ids
         )
-        
-        logger.debug(
-            "completeness_scoring_complete",
-            score=completeness_score,
-            missing=len(missing_dimensions),
-        )
-        
-        # Step 8: Final selection - take top k from primary chunks
+
         final_primary = primary_chunks[:query.top_k]
-        
-        # Calculate data freshness
         oldest_verification, freshness_days = self._calculate_freshness(final_primary)
-        
-        # Build result
+
         result = RetrievalResult(
             query=query,
             retrieved_at=datetime.utcnow(),
@@ -160,131 +267,188 @@ class RetrievalEngine:
             total_filtered=total_filtered,
             total_deduplicated=total_deduplicated,
         )
-        
+
         logger.info(
             "retrieval_complete",
+            query_type=query_type,
             primary_chunks=len(final_primary),
             context_chunks=len(context_chunks),
             conflicts=len(conflicts),
             completeness=completeness_score,
-            has_gaps=result.has_knowledge_gaps,
         )
-        
+
         return result
-    
+
+    # ------------------------------------------------------------------
+    # Fix 10: Comparison query decomposition
+    # ------------------------------------------------------------------
+
+    def _retrieve_comparison(self, query: RetrievalQuery) -> RetrievalResult:
+        """
+        Fix 10: Decompose a comparison query into independent per-card
+        sub-queries, retrieve each in parallel with a card_id filter,
+        then merge into a tagged context.
+
+        This prevents one card's data from dominating or cross-card
+        attribution errors when both cards compete in a blended query.
+        """
+        card_names = _extract_card_names(query.query_text)
+
+        # If we can't identify two distinct cards, fall back to standard retrieval
+        if len(card_names) < 2:
+            logger.debug(
+                "comparison_fallback",
+                reason="fewer than 2 card names detected",
+                query=query.query_text,
+            )
+            raw_chunks = self._multi_collection_retrieval(query)
+        else:
+            # Retrieve each card independently with a card_id filter
+            per_card_chunks: dict[str, list] = {}
+            for card_name in card_names[:2]:  # Limit to 2 cards for now
+                card_query = query.model_copy(
+                    update={"card_ids": [card_name.replace(" ", "-")]}
+                )
+                card_raw = self._multi_collection_retrieval(card_query)
+                per_card_chunks[card_name] = card_raw
+
+            # Merge with explicit card tagging preserved in metadata
+            raw_chunks = []
+            for card_name, card_chunks in per_card_chunks.items():
+                for chunk in card_chunks:
+                    chunk.setdefault("metadata", {})
+                    chunk["metadata"]["_comparison_card"] = card_name
+                    raw_chunks.append(chunk)
+
+        total_retrieved = len(raw_chunks)
+
+        filtered_chunks = self._relevance_filtering(
+            raw_chunks, query.min_similarity, query.include_expired
+        )
+        total_filtered = total_retrieved - len(filtered_chunks)
+
+        ranked_chunks = self._authority_aware_ranking(
+            filtered_chunks,
+            query.semantic_weight,
+            query.authority_weight,
+            query.recency_weight,
+        )
+
+        deduplicated_chunks, total_deduplicated = self._deduplication(ranked_chunks)
+        primary_chunks, context_chunks, conflicts = resolve_conflicts(deduplicated_chunks)
+        completeness_score, missing_dimensions = self._completeness_scoring(
+            primary_chunks, query.card_ids
+        )
+
+        final_primary = primary_chunks[:query.top_k]
+        oldest_verification, freshness_days = self._calculate_freshness(final_primary)
+
+        return RetrievalResult(
+            query=query,
+            retrieved_at=datetime.utcnow(),
+            primary_chunks=final_primary,
+            context_chunks=context_chunks,
+            conflicts=conflicts,
+            has_conflicts=len(conflicts) > 0,
+            completeness_score=completeness_score,
+            missing_dimensions=missing_dimensions,
+            has_knowledge_gaps=completeness_score < 70,
+            oldest_verification=oldest_verification,
+            data_freshness_days=freshness_days,
+            total_retrieved=total_retrieved,
+            total_filtered=total_filtered,
+            total_deduplicated=total_deduplicated,
+        )
+
+    # ------------------------------------------------------------------
+    # Retrieval steps
+    # ------------------------------------------------------------------
+
     def _multi_collection_retrieval(
         self,
         query: RetrievalQuery,
     ) -> List[Dict[str, Any]]:
-        """
-        Step 2: Execute semantic query against multiple collections.
-        
-        Args:
-            query: Retrieval query
-            
-        Returns:
-            List of raw chunk dictionaries from vector store
-        """
-        # Determine which collections to search
+        """Execute semantic query against multiple collections."""
         collections = query.collections or list(CollectionName)
-        
-        # Build metadata filter
         metadata_filter = self._build_metadata_filter(query)
-        
-        # Query each collection
-        all_chunks = []
-        
-        # Convert CollectionName enums to strings
-        collection_names = [c.value if hasattr(c, 'value') else str(c) for c in collections]
-        
-        # Query vector store
+        collection_names = [c.value if hasattr(c, "value") else str(c) for c in collections]
+
         results_by_collection = self.vector_store.query_text(
             query_text=query.query_text,
             collection_names=collection_names,
             n_results=query.top_k,
             where=metadata_filter,
         )
-        
-        # Flatten results and add collection info
+
+        all_chunks = []
         for collection_name, chunks in results_by_collection.items():
-            # Find the CollectionName enum for this collection
             collection_enum = next(
-                (c for c in collections if (c.value if hasattr(c, 'value') else str(c)) == collection_name),
-                collection_name
+                (c for c in collections if (c.value if hasattr(c, "value") else str(c)) == collection_name),
+                collection_name,
             )
-            
             for chunk in chunks:
                 chunk["collection"] = collection_enum
                 all_chunks.append(chunk)
-        
+
         return all_chunks
-    
+
     def _build_metadata_filter(self, query: RetrievalQuery) -> Dict[str, Any]:
-        """
-        Build metadata filter dictionary from query parameters.
-        
-        Args:
-            query: Retrieval query
-            
-        Returns:
-            Metadata filter dictionary for vector store
-        """
+        """Build ChromaDB where-clause from query parameters."""
         conditions = []
-        
+
         if query.card_ids:
             conditions.append({"card_id": {"$in": query.card_ids}})
-        
         if query.issuer:
             conditions.append({"issuer": query.issuer})
-        
         if query.co_brand_partner:
             conditions.append({"co_brand_partner": query.co_brand_partner})
-        
         if query.card_family:
             conditions.append({"card_family": query.card_family})
-        
         if query.topic_primary:
-            conditions.append({"topic_primary": query.topic_primary})
-        
+            # Also match on section_type for documents ingested with new schema
+            conditions.append({"$or": [
+                {"topic_primary": query.topic_primary},
+                {"section_type": query.topic_primary},
+            ]})
         if query.benefit_category:
             conditions.append({"benefit_category": query.benefit_category})
-        
         if query.max_authority_tier:
             conditions.append({"authority_tier": {"$lte": query.max_authority_tier}})
-        
-        if not query.include_expired:
-            # Filter out expired chunks
-            today = datetime.utcnow().date().isoformat()
-            conditions.append({"expiry_date": {"$gte": today}})
-        
-        # Return empty dict if no conditions, single condition directly, or wrap multiple in $and
+
+        # NOTE: expiry_date is stored as ISO string — ChromaDB $gte/$lte does
+        # not support strings, so expiry filtering happens in _relevance_filtering.
+
         if not conditions:
             return {}
         elif len(conditions) == 1:
             return conditions[0]
         else:
             return {"$and": conditions}
-    
+
     def _relevance_filtering(
         self,
         chunks: List[Dict[str, Any]],
         min_similarity: float,
+        include_expired: bool = False,
     ) -> List[Dict[str, Any]]:
         """
-        Step 3: Filter chunks below minimum similarity threshold.
-        
-        Args:
-            chunks: Raw chunks from vector store
-            min_similarity: Minimum cosine similarity threshold
-            
-        Returns:
-            Filtered chunks above threshold
+        Filter by similarity threshold and optionally remove expired chunks.
+
+        expiry_date is stored as an ISO string ("none" or "YYYY-MM-DD").
+        ChromaDB $gte/$lte only supports int/float, so we filter in Python.
         """
-        return [
-            chunk for chunk in chunks
-            if chunk.get("similarity", 0.0) >= min_similarity
-        ]
-    
+        today = datetime.utcnow().date().isoformat()
+        result = []
+        for chunk in chunks:
+            if chunk.get("similarity", 0.0) < min_similarity:
+                continue
+            if not include_expired:
+                expiry = chunk.get("metadata", {}).get("expiry_date", "none")
+                if expiry and expiry != "none" and expiry < today:
+                    continue
+            result.append(chunk)
+        return result
+
     def _authority_aware_ranking(
         self,
         chunks: List[Dict[str, Any]],
@@ -293,29 +457,16 @@ class RetrievalEngine:
         recency_weight: float,
     ) -> List[RetrievedChunk]:
         """
-        Step 4: Re-rank chunks by composite score.
-        
+        Re-rank chunks by composite score:
         composite = (semantic × w1) + (authority × w2) + (recency × w3)
-        
-        Args:
-            chunks: Filtered chunks
-            semantic_weight: Weight for semantic similarity
-            authority_weight: Weight for authority
-            recency_weight: Weight for recency
-            
-        Returns:
-            Ranked list of RetrievedChunk objects
         """
         ranked = []
-        
+
         for chunk in chunks:
-            # Extract metadata
             metadata = chunk.get("metadata", {})
-            
-            # Handle authority_tier - can be int or string enum
+
             authority_tier_raw = metadata.get("authority_tier", 6)
             if isinstance(authority_tier_raw, str):
-                # Map string enum to integer
                 tier_map = {
                     "TIER_1_ISSUER_OFFICIAL": 1,
                     "TIER_2_AGGREGATOR_VERIFIED": 2,
@@ -327,25 +478,25 @@ class RetrievalEngine:
                 authority_tier = tier_map.get(authority_tier_raw, 6)
             else:
                 authority_tier = int(authority_tier_raw)
-            
+
             effective_date_str = metadata.get("effective_date", "1970-01-01")
-            
-            # Calculate component scores
+
             semantic_score = chunk.get("similarity", 0.0)
-            authority_score = 1.0 / authority_tier  # Lower tier = higher score
+            authority_score = 1.0 / authority_tier
             recency_score = self._calculate_recency_score(effective_date_str)
-            
-            # Normalize authority score to 0-1 range (tier 1 = 1.0, tier 6 = 0.167)
-            authority_score_normalized = (authority_score - (1.0/6)) / (1.0 - (1.0/6))
-            
-            # Calculate composite score
+
+            # Normalize authority to 0-1 (tier 1 = 1.0, tier 6 ≈ 0.167)
+            authority_score_normalized = (authority_score - (1.0 / 6)) / (1.0 - (1.0 / 6))
+
             composite_score = (
-                semantic_score * semantic_weight +
-                authority_score_normalized * authority_weight +
-                recency_score * recency_weight
+                semantic_score * semantic_weight
+                + authority_score_normalized * authority_weight
+                + recency_score * recency_weight
             )
-            
-            # Create RetrievedChunk
+
+            section_type = metadata.get("section_type", "")
+            content_layer = metadata.get("content_layer", "card_fact")
+
             retrieved_chunk = RetrievedChunk(
                 chunk_id=chunk.get("id", chunk.get("chunk_id", "unknown")),
                 collection=chunk["collection"],
@@ -355,7 +506,9 @@ class RetrievalEngine:
                 issuer=metadata.get("issuer", "Unknown"),
                 source_url=metadata.get("source_url", ""),
                 authority_tier=authority_tier,
-                topic_primary=metadata.get("topic_primary", "unknown"),
+                topic_primary=metadata.get("topic_primary", section_type or "unknown"),
+                section_type=section_type,
+                content_layer=content_layer,
                 effective_date=effective_date_str,
                 last_verified=metadata.get("last_verified", "1970-01-01"),
                 metadata=metadata,
@@ -364,206 +517,87 @@ class RetrievalEngine:
                 recency_score=recency_score,
                 composite_score=composite_score,
             )
-            
+
             ranked.append(retrieved_chunk)
-        
-        # Sort by composite score (descending)
+
         ranked.sort(key=lambda x: x.composite_score, reverse=True)
-        
         return ranked
-    
+
     def _calculate_recency_score(self, effective_date_str: str) -> float:
         """
-        Calculate recency score from effective date.
-        
-        Newer dates get higher scores. Score decays over time.
-        
-        Args:
-            effective_date_str: ISO date string
-            
-        Returns:
-            Recency score between 0 and 1
+        Recency score from effective date.
+        Score = 1 / (1 + days_old / 365). Recent = 1.0, 1-year-old = 0.5.
         """
         try:
             effective_date = datetime.fromisoformat(effective_date_str).date()
             today = datetime.utcnow().date()
             days_old = (today - effective_date).days
-            
-            # Decay function: score = 1 / (1 + days/365)
-            # Recent (0 days) = 1.0, 1 year old = 0.5, 2 years = 0.33
             score = 1.0 / (1.0 + days_old / 365.0)
-            
             return max(0.0, min(1.0, score))
         except (ValueError, AttributeError):
-            # Invalid date, return low score
             return 0.1
-    
+
     def _deduplication(
         self,
         chunks: List[RetrievedChunk],
     ) -> Tuple[List[RetrievedChunk], int]:
-        """
-        Step 5: Remove duplicate chunk_ids, keeping highest-ranked.
-        
-        Args:
-            chunks: Ranked chunks
-            
-        Returns:
-            Tuple of (deduplicated chunks, number removed)
-        """
-        seen_ids = set()
+        """Remove duplicate chunk_ids, keeping highest-ranked."""
+        seen_ids: set[str] = set()
         deduplicated = []
         removed_count = 0
-        
+
         for chunk in chunks:
             if chunk.chunk_id not in seen_ids:
                 seen_ids.add(chunk.chunk_id)
                 deduplicated.append(chunk)
             else:
                 removed_count += 1
-        
+
         return deduplicated, removed_count
-    
-    def _conflict_detection(
-        self,
-        chunks: List[RetrievedChunk],
-    ) -> Tuple[List[RetrievedChunk], List[RetrievedChunk], List[ConflictInfo]]:
-        """
-        Step 6: Detect conflicts between sources.
-        
-        For each (card_id, topic_primary) pair, if multiple chunks exist
-        from different authority tiers, mark as conflict and move
-        lower-authority chunks to context set.
-        
-        Args:
-            chunks: Deduplicated chunks
-            
-        Returns:
-            Tuple of (primary chunks, context chunks, conflict info list)
-        """
-        # Group chunks by (card_id, topic_primary)
-        groups: Dict[Tuple[str, str], List[RetrievedChunk]] = defaultdict(list)
-        
-        for chunk in chunks:
-            key = (chunk.card_id, chunk.topic_primary)
-            groups[key].append(chunk)
-        
-        primary_chunks = []
-        context_chunks = []
-        conflicts = []
-        
-        for (card_id, topic), group_chunks in groups.items():
-            if len(group_chunks) == 1:
-                # No conflict, add to primary
-                primary_chunks.append(group_chunks[0])
-            else:
-                # Multiple chunks for same (card, topic)
-                # Check if they have different authority tiers
-                authority_tiers = set(c.authority_tier for c in group_chunks)
-                
-                if len(authority_tiers) > 1:
-                    # Conflict detected!
-                    # Sort by authority (lower tier number = higher authority)
-                    group_chunks.sort(key=lambda x: x.authority_tier)
-                    
-                    # Keep highest authority in primary
-                    primary = group_chunks[0]
-                    primary_chunks.append(primary)
-                    
-                    # Move others to context and log conflicts
-                    for conflicting in group_chunks[1:]:
-                        context_chunks.append(conflicting)
-                        
-                        conflict = ConflictInfo(
-                            card_id=card_id,
-                            topic=topic,
-                            primary_chunk_id=primary.chunk_id,
-                            primary_authority=primary.authority_tier,
-                            conflicting_chunk_id=conflicting.chunk_id,
-                            conflicting_authority=conflicting.authority_tier,
-                            description=(
-                                f"Conflict on {card_id} {topic}: "
-                                f"Tier {primary.authority_tier} vs Tier {conflicting.authority_tier}"
-                            ),
-                        )
-                        conflicts.append(conflict)
-                else:
-                    # Same authority tier, no conflict
-                    # Add all to primary (they're complementary)
-                    primary_chunks.extend(group_chunks)
-        
-        return primary_chunks, context_chunks, conflicts
-    
+
     def _completeness_scoring(
         self,
         chunks: List[RetrievedChunk],
         card_ids: Optional[List[str]],
     ) -> Tuple[int, List[str]]:
         """
-        Step 7: Calculate completeness score.
-        
-        Checks which expected topic dimensions have coverage.
-        
-        Args:
-            chunks: Primary chunks
-            card_ids: Card IDs being queried (None = all cards)
-            
-        Returns:
-            Tuple of (completeness score 0-100, list of missing dimensions)
+        Score how many expected section_type dimensions are covered.
+        Uses section_type (new schema) falling back to topic_primary (legacy).
         """
-        # Expected topic dimensions (from architecture)
         expected_dimensions = [
-            "earn_rates",
-            "redemption_paths",
-            "milestones",
-            "exclusions",
             "fees",
-            "lounge_benefits",
-            "insurance_benefits",
-            "offers",
+            "rewards",
+            "lounge",
+            "travel",
+            "milestone",
             "eligibility",
+            "insurance",
         ]
-        
-        # Get covered dimensions from chunks
-        covered_dimensions = set()
+
+        covered_dimensions: set[str] = set()
         for chunk in chunks:
-            topic = chunk.topic_primary
-            if topic in expected_dimensions:
-                covered_dimensions.add(topic)
-        
-        # Calculate score
+            dim = chunk.section_type or chunk.topic_primary
+            if dim in expected_dimensions:
+                covered_dimensions.add(dim)
+
         if not expected_dimensions:
             return 100, []
-        
-        coverage_count = len(covered_dimensions)
-        total_count = len(expected_dimensions)
-        score = int((coverage_count / total_count) * 100)
-        
-        # Find missing dimensions
+
+        score = int((len(covered_dimensions) / len(expected_dimensions)) * 100)
         missing = [d for d in expected_dimensions if d not in covered_dimensions]
-        
         return score, missing
-    
+
     def _calculate_freshness(
         self,
         chunks: List[RetrievedChunk],
     ) -> Tuple[Optional[str], Optional[int]]:
-        """
-        Calculate data freshness from chunks.
-        
-        Args:
-            chunks: Primary chunks
-            
-        Returns:
-            Tuple of (oldest verification date ISO string, days since)
-        """
+        """Calculate data freshness from oldest last_verified date."""
         if not chunks:
             return None, None
-        
-        # Find oldest last_verified date
+
         oldest_date = None
         oldest_str = None
-        
+
         for chunk in chunks:
             try:
                 verified_date = datetime.fromisoformat(chunk.last_verified).date()
@@ -572,14 +606,12 @@ class RetrievalEngine:
                     oldest_str = chunk.last_verified
             except (ValueError, AttributeError):
                 continue
-        
+
         if oldest_date is None:
             return None, None
-        
-        # Calculate days since
+
         today = datetime.utcnow().date()
         days_since = (today - oldest_date).days
-        
         return oldest_str, days_since
 
 

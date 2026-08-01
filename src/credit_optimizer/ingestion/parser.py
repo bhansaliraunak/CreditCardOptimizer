@@ -8,6 +8,7 @@ Output is always clean unicode text.
 """
 
 from pathlib import Path
+import yaml
 import requests
 from bs4 import BeautifulSoup
 from markdownify import markdownify
@@ -74,18 +75,31 @@ class DocumentParser:
         return text, {"source_url": url}
 
     def _extract_frontmatter(self, content: str) -> dict:
-        """Extract YAML-style --- frontmatter into a dict."""
+        """Extract YAML frontmatter block using yaml.safe_load.
+
+        Replaces the hand-rolled key:value parser that silently truncated
+        any value containing a second colon (e.g. source_url: https://...).
+        """
         if not content.startswith("---"):
             return {}
         end = content.find("---", 3)
         if end == -1:
             return {}
         frontmatter_text = content[3:end].strip()
-        result = {}
-        for line in frontmatter_text.splitlines():
-            if ":" in line:
-                key, _, value = line.partition(":")
-                result[key.strip()] = value.strip()
-        return result
+        try:
+            parsed = yaml.safe_load(frontmatter_text)
+            if isinstance(parsed, dict):
+                # Flatten: convert any non-scalar values to strings so
+                # ChromaDB metadata remains str/int/float/bool only.
+                result = {}
+                for k, v in parsed.items():
+                    if isinstance(v, (str, int, float, bool)) or v is None:
+                        result[k] = v
+                    else:
+                        result[k] = str(v)
+                return result
+        except yaml.YAMLError:
+            pass
+        return {}
 
 # Made with Bob

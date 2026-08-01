@@ -123,7 +123,15 @@ class RetrievedChunk(BaseModel):
     issuer: str
     source_url: str
     authority_tier: int
-    topic_primary: str
+    topic_primary: str  # legacy field — mirrors section_type for back-compat
+    section_type: str = Field(
+        default="",
+        description="Controlled section vocabulary: fees|rewards|lounge|travel|milestone|eligibility|insurance|pros|cons|competitors|mitc"
+    )
+    content_layer: str = Field(
+        default="card_fact",
+        description="card_fact|card_update|reference|offer|strategy"
+    )
     effective_date: str
     last_verified: str
     
@@ -157,6 +165,12 @@ class RetrievedChunk(BaseModel):
         ge=0.0,
         le=1.0,
         description="Final composite ranking score"
+    )
+    
+    # Conflict/supersession flag (set by resolve_conflicts)
+    is_superseded: bool = Field(
+        default=False,
+        description="True when a newer card_update chunk overrides this chunk's facts"
     )
 
 

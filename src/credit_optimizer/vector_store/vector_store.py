@@ -172,12 +172,17 @@ class VectorStore:
         results = col.query(**kwargs)
         chunks = []
         for i in range(len(results["ids"][0])):
+            distance = results["distances"][0][i]
+            # ChromaDB cosine distance ranges 0–2.
+            # The correct similarity conversion is 1 - (distance / 2.0),
+            # which maps [0, 2] → [1.0, 0.0] without producing negatives.
+            similarity = 1.0 - (distance / 2.0)
             chunks.append({
                 "id": results["ids"][0][i],
                 "text": results["documents"][0][i],
                 "metadata": results["metadatas"][0][i],
-                "distance": results["distances"][0][i],
-                "similarity": 1 - results["distances"][0][i],
+                "distance": distance,
+                "similarity": similarity,
             })
         return chunks
     
