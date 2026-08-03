@@ -63,34 +63,48 @@ class GroundedExplanationGenerator:
             f"Utility score: {top.utility_score:.2f}",
             f"\nCard facts:",
         ]
-        
+
         # Add earn rates
         if top_facts.earn_rates:
             context_parts.append("Earn rates:")
-            for rate in top_facts.earn_rates[:3]:  # Top 3
-                context_parts.append(f"  - {rate.category}: {rate.points_per_100_inr} {rate.reward_unit} per ₹100")
-        
-        # Add redemption values
+            for rate in top_facts.earn_rates[:3]:
+                context_parts.append(
+                    f"  - {rate.category}: {rate.points_per_100_inr} {rate.reward_unit} per ₹100"
+                )
+
+        # Add redemption values — guard against empty list and zero-value paths
         if top_facts.redemption_values:
-            best_redemption = max(top_facts.redemption_values, key=lambda r: r.value_per_point_inr)
-            context_parts.append(f"\nBest redemption: {best_redemption.path_description} at ₹{best_redemption.value_per_point_inr:.2f} per point")
-        
+            positive_paths = [r for r in top_facts.redemption_values if r.value_per_point_inr > 0]
+            if positive_paths:
+                best_redemption = max(positive_paths, key=lambda r: r.value_per_point_inr)
+                context_parts.append(
+                    f"\nBest redemption: {best_redemption.path_description}"
+                    f" at ₹{best_redemption.value_per_point_inr:.2f} per point"
+                )
+
         # Add milestones
         if top_facts.milestones:
             context_parts.append("\nMilestones:")
             for milestone in top_facts.milestones[:2]:
-                context_parts.append(f"  - Spend ₹{milestone.threshold_inr:,}: {milestone.benefit_description}")
-        
-        # Add fee
-        context_parts.append(f"\nAnnual fee: ₹{top_facts.annual_fee_inr:,}")
-        
+                context_parts.append(
+                    f"  - Spend ₹{milestone.threshold_inr:,}: {milestone.benefit_description}"
+                )
+
+        # Add fee — only render when a non-zero value is known
+        if top_facts.annual_fee_inr:
+            context_parts.append(f"\nAnnual fee: ₹{int(top_facts.annual_fee_inr):,}")
+        else:
+            context_parts.append("\nAnnual fee: not extracted")
+
         # Add update warning
         if has_recent_update:
-            context_parts.append("\n⚠️ Recent policy update detected - recommendation reflects current rates")
-        
+            context_parts.append(
+                "\n⚠️ Recent policy update detected — recommendation reflects current rates"
+            )
+
         # Add utility breakdown
         breakdown = top.utility_breakdown
-        context_parts.append(f"\nUtility breakdown:")
+        context_parts.append("\nUtility breakdown:")
         context_parts.append(f"  - Reward value: {breakdown.reward_value:.1f}")
         context_parts.append(f"  - Milestone value: {breakdown.milestone_value:.1f}")
         context_parts.append(f"  - Fee impact: {breakdown.fee_impact:.1f}")

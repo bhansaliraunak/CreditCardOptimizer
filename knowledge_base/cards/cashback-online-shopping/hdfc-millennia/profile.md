@@ -10,8 +10,13 @@ annual_fee_inr: 1000
 fee_waiver_criteria: "Annual fee waived if annual spend exceeds ₹1,00,000 on eligible categories"
 reward_currency: CashPoints
 forex_markup: "3.5% + GST"
+# Promoted numeric fields for structured ChromaDB filtering.
+income_threshold_inr: 300000        # ₹3,00,000 p.a. — HDFC entry-level income threshold
+forex_markup_pct: 3.5               # 3.5% cross-currency markup (from forex_markup field)
+# lounge_visits not applicable — Millennia is a no-lounge entry card
 target_persona: "Online shopper / young professional spending on Amazon, Flipkart, Swiggy, Zomato who wants everyday cashback"
 effective_date: 2024-01-01
+last_verified: "2024-01-01"
 source: https://www.hdfcbank.com/content/bbp/repositories/723fb80a-2dde-42a3-9793-7ae1be57c87f/2024/millennia-card-mitc.pdf
 ---
 

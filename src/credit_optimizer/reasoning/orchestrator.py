@@ -1,8 +1,22 @@
 """
-Reasoning Orchestrator
+Reasoning Orchestrator  [UNUSED — NOT WIRED INTO CLI]
 
-Coordinates the complete reasoning pipeline from user query to recommendation.
-Routes queries to appropriate handlers based on query type.
+This module is a complete, independently-designed reasoning pipeline that was
+built in parallel with reasoning/engine.py. It is NOT used by the live call
+graph (cli.py → engine.py). No code path from cli.py instantiates this class.
+
+Differences from the live engine.py path:
+- Uses extraction.extractor.FactExtractor  (requires explicit llm_provider arg)
+  instead of extraction.fact_extractor.FactExtractor (self-initialising, async).
+- Uses extraction.models.ExtractedCardFacts
+  instead of extraction.fact_schema.ExtractedCardFacts (used by utility.py).
+- Uses optimization.optimizer.OptimizationEngine (9-component full utility fn)
+  instead of optimization.utility.RetrievalBasedUtilityCalculator (live path).
+- Uses optimization.models.UtilityBreakdown (Pydantic, .total_utility)
+  instead of optimization.utility.UtilityBreakdown (dataclass, .total).
+
+Do NOT import from this module in new code. Refer to reasoning/engine.py for
+the canonical pipeline.
 """
 
 from typing import Any, List, Dict, Optional, Tuple

@@ -27,7 +27,7 @@ from ..optimization.weights import get_weights, UserPersona, RiskTolerance
 from ..optimization.constraints import RetrievalBasedConstraintChecker
 from ..ranking.ranker import RecommendationRanker
 from ..explanation.generator import GroundedExplanationGenerator
-from ..vector_store import VectorStore
+from ..vector_store import VectorStore, CollectionName
 from ..registry.store import RegistryStore
 from ..llm import get_llm
 from ..config import settings
@@ -79,7 +79,12 @@ class ReasoningEngine:
         log.info("reasoning_start", prompt_preview=user_prompt[:80])
 
         # 1. Extract intent + update user profile
-        intent = await self._intent_extractor.extract(user_prompt, session.history)
+        # Pass known card IDs so the extractor can validate LLM-returned names
+        # against the live index rather than relying on a hardcoded mapping stub.
+        known_card_ids = self._store.get_all_card_ids()
+        intent = await self._intent_extractor.extract(
+            user_prompt, session.history, known_card_ids=known_card_ids
+        )
         session.profile = await self._profile_builder.extract_from_prompt(
             user_prompt, session.profile
         )
@@ -100,8 +105,14 @@ class ReasoningEngine:
             query_obj = RetrievalQuery(
                 query_text=retrieval_query,
                 card_ids=[card_id],
-                collections=["card_facts", "card_updates", "card_milestones", "merchant_offers"],
-                include_expired=True,  # Don't filter by expiry date for now
+                # CollectionName enums are required — plain strings fail Pydantic validation.
+                collections=[
+                    CollectionName.CARD_FACTS,
+                    CollectionName.CARD_UPDATES,
+                    CollectionName.CARD_MILESTONES,
+                    CollectionName.MERCHANT_OFFERS,
+                ],
+                include_expired=True,
                 min_similarity=settings.retrieval_min_relevance,
             )
             result = self._retriever.retrieve(query_obj)

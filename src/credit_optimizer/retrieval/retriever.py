@@ -22,6 +22,28 @@ from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
 import structlog
 
+# Regex to extract a numeric INR figure from eligibility queries.
+# Matches patterns like: "₹6 LPA", "6 lpa", "₹6,00,000", "Rs. 6L", "6 lakhs per annum"
+_INCOME_EXTRACT = re.compile(
+    r"""
+    (?:₹|rs\.?\s*)?                     # optional ₹ / Rs
+    (\d[\d,]*(?:\.\d+)?)                 # the numeric part (may have commas or decimal)
+    \s*
+    (?:
+        lpa |                            # 6 LPA
+        lakhs?\s+per\s+annum |          # 6 lakhs per annum
+        l\.?p\.?a\.? |                  # 6 l.p.a
+        lakhs? |                        # 6 lakh (treat as annual)
+        cr\.? |                         # crore
+        crore |
+        k\b                             # 6k / 60k (treat as monthly → annualise)
+    )
+    |
+    (?:₹|rs\.?\s*)(\d[\d,]{4,})         # bare large rupee amount: ₹6,00,000 / ₹600000
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+
 from ..vector_store import VectorStore, CollectionName
 from ..registry.store import RegistryStore
 from .models import (
@@ -45,7 +67,8 @@ _ELIGIBILITY_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 _FEATURE_KEYWORDS = re.compile(
-    r"\b(lounge|reward rate|forex|movie|cashback|earn rate|milestone|annual fee|best|highest|most|which card)\b",
+    r"\b(lounge|reward rate|forex|movie|cashback|earn rate|milestone|annual fee|which card)\b"
+    r"|\b(best|highest|most)\b.{0,30}\b(lounge|reward|forex|cashback|earn|movie|fuel|travel benefit)\b",
     re.IGNORECASE,
 )
 
@@ -185,7 +208,30 @@ class RetrievalEngine:
     ):
         self.vector_store = vector_store
         self.registry_store = registry_store
-        logger.info("retrieval_engine_initialized")
+        # Warm up the card-name gazetteer from the live index so it stays in
+        # sync with the corpus rather than drifting vs. the hard-coded list.
+        self._known_card_slugs: list[str] = self._load_card_slugs()
+        logger.info(
+            "retrieval_engine_initialized",
+            known_cards=len(self._known_card_slugs),
+        )
+
+    def _load_card_slugs(self) -> list[str]:
+        """
+        Auto-derive card slugs from the vector store so _extract_card_names()
+        stays in sync with the actual corpus without requiring manual edits.
+
+        Falls back to the module-level _CARD_NAMES gazetteer if the vector
+        store is unavailable or returns no results.
+        """
+        try:
+            slugs = self.vector_store.get_all_card_ids()
+            if slugs:
+                logger.debug("card_slugs_loaded_from_vector_store", count=len(slugs))
+                return [s.lower().replace("_", "-").replace(" ", "-") for s in slugs]
+        except Exception as exc:
+            logger.debug("card_slug_load_failed", error=str(exc))
+        return list(_CARD_NAMES)
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -222,6 +268,10 @@ class RetrievalEngine:
         # Fix 10: comparison decomposition
         if query_type == "comparison":
             return self._retrieve_comparison(query)
+
+        # Phase 3: structured-filter eligibility path
+        if query_type == "eligibility":
+            return self._retrieve_eligibility(query)
 
         # Standard single-path retrieval
         raw_chunks = self._multi_collection_retrieval(query)
@@ -312,11 +362,14 @@ class RetrievalEngine:
                 card_raw = self._multi_collection_retrieval(card_query)
                 per_card_chunks[card_name] = card_raw
 
-            # Merge with explicit card tagging preserved in metadata
+            # Merge — tag each raw dict with which card it came from so the
+            # tag survives into the RetrievedChunk.metadata dict after ranking.
+            # (chunk is a plain dict here; setdefault is valid.)
             raw_chunks = []
             for card_name, card_chunks in per_card_chunks.items():
                 for chunk in card_chunks:
-                    chunk.setdefault("metadata", {})
+                    if "metadata" not in chunk:
+                        chunk["metadata"] = {}
                     chunk["metadata"]["_comparison_card"] = card_name
                     raw_chunks.append(chunk)
 
@@ -359,6 +412,186 @@ class RetrievalEngine:
             total_filtered=total_filtered,
             total_deduplicated=total_deduplicated,
         )
+
+    # ------------------------------------------------------------------
+    # Phase 3: Eligibility structured-filter path
+    # ------------------------------------------------------------------
+
+    def _retrieve_eligibility(self, query: RetrievalQuery) -> RetrievalResult:
+        """
+        Phase 3: Structured-filter-first path for eligibility queries.
+
+        Algorithm (per spec section 2.7):
+        1. Extract an income figure from the query text (regex, not LLM).
+        2. Build a ChromaDB where-clause: income_threshold_inr <= stated_income
+           (cards whose threshold is at or below the user's salary qualify).
+        3. Filter by section_type=eligibility so we only pull eligibility chunks.
+        4. Fall back to standard dense retrieval if no income figure is found,
+           but still pin section_type=eligibility so the answer is grounded in
+           the right content.
+
+        This ensures eligibility answers are deterministic where the underlying
+        fact is structured, rather than relying on embedding similarity.
+        """
+        income_inr = self._extract_income_inr(query.query_text)
+
+        logger.debug(
+            "eligibility_query",
+            income_extracted=income_inr,
+            query=query.query_text,
+        )
+
+        # Build a modified query that narrows to eligibility section_type chunks
+        # and (if we got an income figure) filters on the promoted numeric field.
+        extra_conditions: list[Dict[str, Any]] = [{"section_type": "eligibility"}]
+
+        if income_inr is not None:
+            # income_threshold_inr stored as int; include cards whose threshold
+            # is at or below what the user earns — i.e. the user qualifies.
+            extra_conditions.append({"income_threshold_inr": {"$lte": income_inr}})
+
+        # Merge with any caller-supplied where conditions (e.g. card_id filter)
+        caller_filter = self._build_metadata_filter(query)
+        if caller_filter:
+            all_conditions = [caller_filter] + extra_conditions
+        else:
+            all_conditions = extra_conditions
+
+        if len(all_conditions) == 1:
+            elig_filter: Dict[str, Any] = all_conditions[0]
+        else:
+            elig_filter = {"$and": all_conditions}
+
+        collections = query.collections or list(CollectionName)
+        collection_names = [c.value if hasattr(c, "value") else str(c) for c in collections]
+
+        results_by_collection = self.vector_store.query_text(
+            query_text=query.query_text,
+            collection_names=collection_names,
+            n_results=query.top_k,
+            where=elig_filter,
+        )
+
+        raw_chunks: List[Dict[str, Any]] = []
+        for collection_name, chunks in results_by_collection.items():
+            collection_enum = next(
+                (c for c in collections if (c.value if hasattr(c, "value") else str(c)) == collection_name),
+                collection_name,
+            )
+            for chunk in chunks:
+                chunk["collection"] = collection_enum
+                raw_chunks.append(chunk)
+
+        total_retrieved = len(raw_chunks)
+
+        # If structured filter returned nothing, fall back to standard dense search
+        # scoped to eligibility section only (no income constraint).
+        if not raw_chunks and income_inr is not None:
+            logger.debug(
+                "eligibility_structured_filter_empty",
+                reason="no cards matched income_threshold_inr filter; falling back to dense search",
+                income_inr=income_inr,
+            )
+            fallback_filter = {"$and": [{"section_type": "eligibility"}, caller_filter]} if caller_filter else {"section_type": "eligibility"}
+            fb_results = self.vector_store.query_text(
+                query_text=query.query_text,
+                collection_names=collection_names,
+                n_results=query.top_k,
+                where=fallback_filter,
+            )
+            for collection_name, chunks in fb_results.items():
+                collection_enum = next(
+                    (c for c in collections if (c.value if hasattr(c, "value") else str(c)) == collection_name),
+                    collection_name,
+                )
+                for chunk in chunks:
+                    chunk["collection"] = collection_enum
+                    raw_chunks.append(chunk)
+            total_retrieved = len(raw_chunks)
+
+        filtered_chunks = self._relevance_filtering(
+            raw_chunks, query.min_similarity, query.include_expired
+        )
+        total_filtered = total_retrieved - len(filtered_chunks)
+
+        ranked_chunks = self._authority_aware_ranking(
+            filtered_chunks,
+            query.semantic_weight,
+            query.authority_weight,
+            query.recency_weight,
+        )
+
+        deduplicated_chunks, total_deduplicated = self._deduplication(ranked_chunks)
+        primary_chunks, context_chunks, conflicts = resolve_conflicts(deduplicated_chunks)
+        completeness_score, missing_dimensions = self._completeness_scoring(
+            primary_chunks, query.card_ids
+        )
+
+        final_primary = primary_chunks[:query.top_k]
+        oldest_verification, freshness_days = self._calculate_freshness(final_primary)
+
+        return RetrievalResult(
+            query=query,
+            retrieved_at=datetime.utcnow(),
+            primary_chunks=final_primary,
+            context_chunks=context_chunks,
+            conflicts=conflicts,
+            has_conflicts=len(conflicts) > 0,
+            completeness_score=completeness_score,
+            missing_dimensions=missing_dimensions,
+            has_knowledge_gaps=completeness_score < 70,
+            oldest_verification=oldest_verification,
+            data_freshness_days=freshness_days,
+            total_retrieved=total_retrieved,
+            total_filtered=total_filtered,
+            total_deduplicated=total_deduplicated,
+        )
+
+    @staticmethod
+    def _extract_income_inr(query_text: str) -> Optional[int]:
+        """
+        Parse an annual income in INR from natural-language query text.
+
+        Handles: "₹6 LPA", "6 lpa", "₹6,00,000", "50k per month", "6 lakhs".
+        Monthly figures (k suffix without lpa/lakh context) are annualised × 12.
+        Lakh figures are multiplied by 100,000.
+        Returns None if no parseable figure is found.
+        """
+        text_lower = query_text.lower()
+        match = _INCOME_EXTRACT.search(text_lower)
+        if not match:
+            return None
+
+        # Group 1: amount with suffix (6 LPA / 6 lakhs / 50k)
+        # Group 2: bare large rupee amount after ₹/Rs (₹6,00,000)
+        if match.group(2) is not None:
+            # Bare ₹ amount — treat as full rupee value
+            try:
+                return int(match.group(2).replace(",", ""))
+            except ValueError:
+                return None
+
+        raw_num = match.group(1).replace(",", "")
+        try:
+            num = float(raw_num)
+        except ValueError:
+            return None
+
+        suffix = match.group(0)[len(match.group(1)):].strip().lower().lstrip("₹").strip()
+
+        if "cr" in suffix or "crore" in suffix:
+            return int(num * 10_000_000)
+        if "k" in suffix and "lpa" not in suffix and "lakh" not in suffix:
+            # e.g. "60k per month" — annualise
+            return int(num * 1_000 * 12)
+        if "lpa" in suffix or "lakh" in suffix or "l.p.a" in suffix:
+            return int(num * 100_000)
+
+        # Bare number — if < 1000 assume it's in lakhs (e.g. user typed "6" meaning ₹6L)
+        if num < 1000:
+            return int(num * 100_000)
+        # Already a full rupee figure
+        return int(num)
 
     # ------------------------------------------------------------------
     # Retrieval steps
