@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from ..config import settings
 from ..llm.base import get_llm
 from .clarifying_questions import is_broad_query
+from ..resolution.card_resolver import CardAliasIndex
 
 
 class ExtractedIntent(BaseModel):
@@ -29,7 +30,7 @@ Extract the user's intent from their query. Output ONLY JSON.
 
 Schema:
 {
-  "intent_type": "recommendation" | "comparison" | "devaluation_check" | "milestone_check",
+  "intent_type": "recommendation" | "comparison" | "devaluation_check" | "milestone_check" | "eligibility",
   "mentioned_card_ids": ["card_id"],
   "is_about_devaluation": boolean,
   "is_about_milestone": boolean,
@@ -46,9 +47,13 @@ If the exact card name is ambiguous, include your best guess slug.
 def _normalise_to_slug(name: str) -> str:
     """Convert a card name or partial slug to snake_case slug form."""
     name = name.strip().lower()
-    # Replace spaces, hyphens, and runs of non-alphanumeric chars with underscore
     name = re.sub(r"[^a-z0-9]+", "_", name)
     return name.strip("_")
+
+
+def _build_resolver(known_card_ids: list[str]) -> CardAliasIndex:
+    """Build a CardAliasIndex from a plain list of card_id strings."""
+    return CardAliasIndex.from_card_ids(known_card_ids)
 
 
 def _validate_card_ids(
@@ -56,44 +61,22 @@ def _validate_card_ids(
     known_ids: list[str],
 ) -> list[str]:
     """
-    Validate LLM-returned card IDs against the live vector store index.
+    Validate and normalise LLM-returned card IDs against the live index.
 
-    The LLM is instructed to return slug-format IDs but may return display names
-    or close variants. Strategy:
-    1. Exact match against known_ids (pass through).
-    2. Normalise both sides and try again (catches capitalisation differences).
-    3. Prefix match — LLM may return "hdfc_millennia" when the stored ID is
-       "hdfc_millennia_credit_card".
-    4. Unknown IDs are dropped rather than silently passed through, which
-       previously caused RetrievalQuery to filter for a non-existent card_id
-       and return zero chunks.
-
-    When known_ids is empty (vector store not yet populated) every ID is
-    passed through unchanged so development/test flows are not blocked.
+    Uses CardAliasIndex for robust partial-name resolution (e.g. "Travel One"
+    → "hsbc_travelone").  Falls back to slug normalisation when the vector
+    store is not yet populated so dev/test flows are never blocked.
     """
     if not known_ids:
         return [_normalise_to_slug(i) for i in raw_ids]
 
-    known_set = set(known_ids)
-    known_normalised = {_normalise_to_slug(k): k for k in known_ids}
+    resolver = _build_resolver(known_ids)
     resolved: list[str] = []
-
     for raw_id in raw_ids:
-        slug = _normalise_to_slug(raw_id)
-
-        if raw_id in known_set:
-            resolved.append(raw_id)
-        elif slug in known_set:
-            resolved.append(slug)
-        elif slug in known_normalised:
-            resolved.append(known_normalised[slug])
-        else:
-            # Prefix match: "travelone" hits "hsbc_travelone"
-            prefix_hits = [k for k in known_ids if slug in k or k in slug]
-            if prefix_hits:
-                resolved.append(prefix_hits[0])
-            # If no match, drop — returning a phantom ID is worse than returning none.
-
+        hit = resolver.resolve(raw_id)
+        if hit:
+            resolved.append(hit)
+        # No match → drop; a phantom card_id produces zero chunks, which is worse.
     return resolved
 
 
@@ -142,10 +125,16 @@ class IntentExtractor:
         raw_mentioned = data.get("mentioned_card_ids") or []
         mentioned = _validate_card_ids(raw_mentioned, known_card_ids or [])
 
+        # If the LLM returned nothing, try extracting card names directly from
+        # the prompt text via the alias index (catches "Travel One", "Infinia", etc.)
+        if not mentioned and known_card_ids:
+            resolver = _build_resolver(known_card_ids)
+            mentioned = resolver.extract_from_text(prompt)
+
         return ExtractedIntent(
             raw_query=prompt,
             intent_type=data.get("intent_type", "recommendation"),
-            mentioned_card_ids=mentioned,
+            mentioned_card_ids=list(dict.fromkeys(mentioned)),  # deduplicate, preserve order
             is_about_devaluation=data.get("is_about_devaluation", False),
             is_about_milestone=data.get("is_about_milestone", False),
             is_comparison=data.get("is_comparison", False),

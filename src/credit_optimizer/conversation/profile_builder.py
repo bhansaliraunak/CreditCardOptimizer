@@ -32,7 +32,8 @@ class InferredSpendPattern(BaseModel):
 
 
 class InferredUserProfile(BaseModel):
-    monthly_income_inr: Optional[float] = None
+    annual_income_inr: Optional[float] = None   # e.g. 500000 for 5 LPA
+    monthly_income_inr: Optional[float] = None  # e.g. 41667 for 5 LPA
     monthly_spend_inr: Optional[float] = None
     spend_patterns: list[InferredSpendPattern] = []
     travels_internationally: bool = False
@@ -52,6 +53,7 @@ Output ONLY a JSON object. Do not hallucinate — only extract what is stated.
 
 Fields to extract (all optional):
 {
+  "annual_income_inr": number or null,
   "monthly_income_inr": number or null,
   "monthly_spend_inr": number or null,
   "spend_patterns": [{"category": "string", "monthly_amount_inr": number, "confidence": 0-1}],
@@ -64,6 +66,13 @@ Fields to extract (all optional):
   "outstanding_amount_inr": number or null,
   "persona_hint": "traveler" | "cashback_optimizer" | "debt_stressed" | "milestone_hunter" | null
 }
+
+Income rules:
+- "5 LPA", "5LPA", "5 lakhs per annum" → annual_income_inr: 500000
+- "1.2 LPM", "1.2LPM", "1.2 lakhs per month" → monthly_income_inr: 120000
+- "₹50,000/month", "50k per month" → monthly_income_inr: 50000
+- "₹6,00,000 per year" → annual_income_inr: 600000
+When both are implied by a single figure, populate the matching field only.
 
 Categories for spend_patterns: dining, online_shopping, groceries, travel_booking,
 fuel, entertainment, international, utilities.
@@ -113,6 +122,8 @@ class ProfileBuilder:
     def _merge(self, existing: InferredUserProfile, new: InferredUserProfile) -> InferredUserProfile:
         """New values override existing only if they are more specific."""
         merged = existing.model_copy()
+        if new.annual_income_inr:
+            merged.annual_income_inr = new.annual_income_inr
         if new.monthly_income_inr:
             merged.monthly_income_inr = new.monthly_income_inr
         if new.spend_patterns:

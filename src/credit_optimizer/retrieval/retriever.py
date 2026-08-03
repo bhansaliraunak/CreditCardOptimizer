@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional, Tuple
 from collections import defaultdict
 import structlog
+from ..resolution.card_resolver import CardAliasIndex
 
 # Regex to extract a numeric INR figure from eligibility queries.
 # Matches patterns like: "₹6 LPA", "6 lpa", "₹6,00,000", "Rs. 6L", "6 lakhs per annum"
@@ -72,25 +73,32 @@ _FEATURE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
-# A very lightweight card-name gazetteer — extend as the corpus grows.
-_CARD_NAMES = [
-    "infinia", "regalia", "millennia", "diners", "axis atlas", "axis ace",
-    "amex platinum", "amex gold", "hsbc travelone", "travelone",
-    "sbi simplycash", "sbi elite", "icici amazon", "amazon pay",
-    "flipkart axis", "swiggy hdfc", "zomato rbl",
-]
+def _extract_card_names(
+    query_text: str,
+    resolver: Optional["CardAliasIndex"] = None,
+) -> list[str]:
+    """
+    Return canonical card_id slugs mentioned in the query.
+
+    Delegates entirely to CardAliasIndex, which is built at runtime from the
+    live vector store card IDs.  Returns an empty list when no resolver is
+    available (safe default — callers treat zero card hits as 'general' query).
+    """
+    if resolver is not None:
+        return resolver.extract_from_text(query_text)
+    return []
 
 
-def _detect_query_type(query_text: str) -> str:
+def _detect_query_type(
+    query_text: str,
+    resolver: Optional["CardAliasIndex"] = None,
+) -> str:
     """
     Classify query into one of four types using deterministic heuristics.
 
     Returns: "comparison" | "eligibility" | "feature" | "general"
     """
-    text_lower = query_text.lower()
-
-    # Count distinct card-name mentions for comparison detection
-    card_hits = sum(1 for name in _CARD_NAMES if name in text_lower)
+    card_hits = len(_extract_card_names(query_text, resolver))
 
     if card_hits >= 2 and _COMPARISON_KEYWORDS.search(query_text):
         return "comparison"
@@ -99,12 +107,6 @@ def _detect_query_type(query_text: str) -> str:
     if _FEATURE_KEYWORDS.search(query_text) and card_hits == 0:
         return "feature"
     return "general"
-
-
-def _extract_card_names(query_text: str) -> list[str]:
-    """Return card slugs mentioned in the query (best-effort)."""
-    text_lower = query_text.lower()
-    return [name for name in _CARD_NAMES if name in text_lower]
 
 
 # ---------------------------------------------------------------------------
@@ -208,8 +210,16 @@ class RetrievalEngine:
     ):
         self.vector_store = vector_store
         self.registry_store = registry_store
-        # Warm up the card-name gazetteer from the live index so it stays in
-        # sync with the corpus rather than drifting vs. the hard-coded list.
+        # Build the live alias index.  Try the registry first; if it has no cards
+        # (common when the SQLite DB hasn't been populated yet) seed from the
+        # vector store's card IDs instead so partial-name matching still works.
+        alias_index = CardAliasIndex.from_registry(registry_store)
+        if not alias_index._alias_map:
+            vs_card_ids = self.vector_store.get_all_card_ids()
+            if vs_card_ids:
+                alias_index = CardAliasIndex.from_card_ids(vs_card_ids)
+                logger.debug("alias_index_seeded_from_vector_store", card_count=len(vs_card_ids))
+        self._alias_resolver: CardAliasIndex = alias_index
         self._known_card_slugs: list[str] = self._load_card_slugs()
         logger.info(
             "retrieval_engine_initialized",
@@ -217,21 +227,15 @@ class RetrievalEngine:
         )
 
     def _load_card_slugs(self) -> list[str]:
-        """
-        Auto-derive card slugs from the vector store so _extract_card_names()
-        stays in sync with the actual corpus without requiring manual edits.
-
-        Falls back to the module-level _CARD_NAMES gazetteer if the vector
-        store is unavailable or returns no results.
-        """
+        """Return all card slugs from the vector store (used for logging/stats only)."""
         try:
             slugs = self.vector_store.get_all_card_ids()
             if slugs:
                 logger.debug("card_slugs_loaded_from_vector_store", count=len(slugs))
-                return [s.lower().replace("_", "-").replace(" ", "-") for s in slugs]
+                return slugs
         except Exception as exc:
             logger.debug("card_slug_load_failed", error=str(exc))
-        return list(_CARD_NAMES)
+        return []
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -261,8 +265,8 @@ class RetrievalEngine:
             top_k=query.top_k,
         )
 
-        # Fix 9: detect query type
-        query_type = _detect_query_type(query.query_text)
+        # Fix 9: detect query type — pass live resolver for partial-name matching
+        query_type = _detect_query_type(query.query_text, self._alias_resolver)
         logger.debug("query_type_detected", query_type=query_type)
 
         # Fix 10: comparison decomposition
@@ -342,7 +346,7 @@ class RetrievalEngine:
         This prevents one card's data from dominating or cross-card
         attribution errors when both cards compete in a blended query.
         """
-        card_names = _extract_card_names(query.query_text)
+        card_names = _extract_card_names(query.query_text, self._alias_resolver)
 
         # If we can't identify two distinct cards, fall back to standard retrieval
         if len(card_names) < 2:
@@ -450,8 +454,27 @@ class RetrievalEngine:
             # is at or below what the user earns — i.e. the user qualifies.
             extra_conditions.append({"income_threshold_inr": {"$lte": income_inr}})
 
-        # Merge with any caller-supplied where conditions (e.g. card_id filter)
-        caller_filter = self._build_metadata_filter(query)
+        # Auto-detect card names mentioned in the query and inject a card_id
+        # filter so the eligibility path doesn't bleed into unrelated cards.
+        # Only applies when the caller hasn't already pinned card_ids.
+        effective_card_ids = list(query.card_ids or [])
+        if not effective_card_ids:
+            detected_slugs = _extract_card_names(query.query_text, self._alias_resolver)
+            if detected_slugs:
+                effective_card_ids = detected_slugs
+                logger.debug(
+                    "eligibility_card_ids_auto_detected",
+                    detected=detected_slugs,
+                )
+
+        # Build caller filter — use effective_card_ids (may include auto-detected ones)
+        if effective_card_ids != list(query.card_ids or []):
+            # Temporarily augment the query so _build_metadata_filter picks up slugs
+            augmented_query = query.model_copy(update={"card_ids": effective_card_ids})
+            caller_filter = self._build_metadata_filter(augmented_query)
+        else:
+            caller_filter = self._build_metadata_filter(query)
+
         if caller_filter:
             all_conditions = [caller_filter] + extra_conditions
         else:
@@ -484,21 +507,42 @@ class RetrievalEngine:
 
         total_retrieved = len(raw_chunks)
 
-        # If structured filter returned nothing, fall back to standard dense search
-        # scoped to eligibility section only (no income constraint).
+        # If structured filter returned nothing, fall back to dense search scoped
+        # to section_type=eligibility.  Crucially we KEEP any card_id filter from
+        # the caller so we do not pull in chunks from unrelated cards.  We also
+        # keep the income_threshold_inr constraint when one was found — the dense
+        # fallback is only meant to handle cards whose ingested metadata lacks the
+        # numeric field, not to bypass the eligibility gate entirely.
         if not raw_chunks and income_inr is not None:
             logger.debug(
                 "eligibility_structured_filter_empty",
                 reason="no cards matched income_threshold_inr filter; falling back to dense search",
                 income_inr=income_inr,
             )
-            fallback_filter = {"$and": [{"section_type": "eligibility"}, caller_filter]} if caller_filter else {"section_type": "eligibility"}
+
+            # Re-use all_conditions assembled above (already includes section_type
+            # + income_threshold_inr + any caller card_id filter).  Drop only the
+            # income_threshold_inr leg so cards without the field are surfaced, but
+            # retain the card_id and section_type legs.
+            fallback_conditions: list[Dict[str, Any]] = [
+                cond for cond in all_conditions
+                if not (isinstance(cond, dict) and "income_threshold_inr" in cond)
+            ]
+            if len(fallback_conditions) == 0:
+                fallback_filter: Dict[str, Any] = {}
+            elif len(fallback_conditions) == 1:
+                fallback_filter = fallback_conditions[0]
+            else:
+                fallback_filter = {"$and": fallback_conditions}
+
             fb_results = self.vector_store.query_text(
                 query_text=query.query_text,
                 collection_names=collection_names,
                 n_results=query.top_k,
-                where=fallback_filter,
+                where=fallback_filter if fallback_filter else None,
             )
+            logger.debug("fallback_filter", filter=fallback_filter, caller_filter=caller_filter)
+
             for collection_name, chunks in fb_results.items():
                 collection_enum = next(
                     (c for c in collections if (c.value if hasattr(c, "value") else str(c)) == collection_name),
