@@ -14,10 +14,14 @@ Both LLM calls are in the SUPPORT layer, not the reasoning layer.
 """
 
 import json
+import re
+import structlog
 from .fact_schema import ExtractedCardFacts, EarnRate, RedemptionValue, MilestoneRule, RewardExclusion, ActiveOffer
 from ..config import settings
 from ..retrieval.retriever import RetrievalResult
 from ..llm.base import get_llm
+
+log = structlog.get_logger()
 
 
 EXTRACTION_SYSTEM_PROMPT = """
@@ -52,6 +56,66 @@ Mark updated fields with the new effective_date from the update document.
 """.strip()
 
 
+def _repair_truncated_json(raw: str) -> dict | None:
+    """
+    Attempt to recover a JSON object truncated by a token limit.
+
+    Strategy: walk the string tracking open braces/brackets and whether we are
+    inside a string literal.  At the end of the string, close any open
+    structures in reverse order and re-parse.  If the result still fails to
+    parse, return None so the caller can fall back to empty facts.
+
+    Only scalar top-level fields that were fully written before truncation are
+    preserved — incomplete inner arrays are closed as empty `[]`.
+    """
+    depth_stack: list[str] = []   # tracks '{' and '[' openers
+    in_string = False
+    escape_next = False
+
+    for ch in raw:
+        if escape_next:
+            escape_next = False
+            continue
+        if ch == '\\' and in_string:
+            escape_next = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == '{':
+            depth_stack.append('}')
+        elif ch == '[':
+            depth_stack.append(']')
+        elif ch in ('}', ']'):
+            if depth_stack and depth_stack[-1] == ch:
+                depth_stack.pop()
+
+    if not depth_stack and not in_string:
+        # Already balanced — the parse failure was not due to truncation.
+        return None
+
+    # Close open structures in reverse order, trimming any trailing comma first
+    # so we don't produce {"key": "value",} which is also invalid.
+    candidate = raw.rstrip().rstrip(',')
+    if in_string:
+        # Truncation happened inside a string literal — close the string then
+        # trim back to the last structural boundary (, or { or [) so we don't
+        # emit a partial string value that poisons the enclosing object.
+        for i in range(len(candidate) - 1, -1, -1):
+            if candidate[i] in (',', '{', '['):
+                candidate = candidate[:i] if candidate[i] == ',' else candidate[:i + 1]
+                break
+    candidate += ''.join(reversed(depth_stack))
+
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+
+
+
 class FactExtractor:
 
     def __init__(self):
@@ -76,14 +140,32 @@ class FactExtractor:
         raw = await self._llm.generate(
             system=EXTRACTION_SYSTEM_PROMPT,
             prompt=prompt,
-            max_tokens=2000,
+            max_tokens=4096,
         )
-        raw = raw.replace("```json", "").replace("```", "").strip()
+
+        # Aggressive JSON cleaning — same pattern as intent_extractor.
+        raw = re.sub(r'^```(?:json)?\s*', '', raw.strip(), flags=re.IGNORECASE)
+        raw = re.sub(r'\s*```$', '', raw)
+        start = raw.find('{')
+        end   = raw.rfind('}')
+        if start != -1 and end != -1 and end > start:
+            raw = raw[start:end + 1]
 
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            return self._fallback_facts(card_id)
+            # The response was likely truncated mid-object by the token limit.
+            # Attempt recovery by counting unclosed brackets and appending the
+            # minimum closing characters needed to produce valid JSON, then
+            # re-parse.  Only the already-complete top-level fields are used —
+            # incomplete inner arrays are naturally empty after truncation repair.
+            data = _repair_truncated_json(raw)
+            if data is None:
+                log.warning("fact_extraction_parse_failure", card_id=card_id,
+                            raw_preview=raw[:200])
+                return self._fallback_facts(card_id)
+            log.info("fact_extraction_truncation_repaired", card_id=card_id,
+                     raw_len=len(raw))
 
         # Determine freshness from most recent chunk
         all_chunks = retrieval_result.primary_chunks + retrieval_result.context_chunks

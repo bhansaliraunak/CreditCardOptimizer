@@ -45,6 +45,16 @@ def _split_compound(word: str) -> str:
     return split if split != word else word
 
 
+# Words that appear inside card-name aliases but carry no card-identification
+# signal on their own.  Used by extract_from_text Pass 2 to skip obvious
+# non-card tokens during per-word resolve().  Keep this list small — only add
+# a word if it demonstrably causes false positives in practice.
+_ALIAS_STOP_WORDS: Set[str] = {
+    "for", "the", "and", "with", "is", "am", "are",
+    "my", "i", "a", "an", "of", "to", "in", "about",
+}
+
+
 @dataclass
 class CardAliasIndex:
     """Immutable alias-to-card_id lookup built from registry manifests."""
@@ -96,9 +106,22 @@ class CardAliasIndex:
 
             # Short name without issuer prefix (the critical fix!)
             words = name_lower.split()
-            if len(words) > 1:
-                # Try dropping first word (issuer)
-                no_issuer = " ".join(words[1:])
+
+            # Determine how many leading words form the issuer name.
+            # Known multi-word issuers must be listed here so that the product
+            # name is derived by dropping all issuer words, not just the first.
+            # e.g. "American Express Platinum Travel" → issuer_len=2 → "Platinum Travel"
+            _MULTI_WORD_ISSUERS: list[tuple[str, ...]] = [
+                ("american", "express"),
+            ]
+            issuer_len = 1  # default: single-word issuer
+            for prefix in _MULTI_WORD_ISSUERS:
+                if words[:len(prefix)] == list(prefix):
+                    issuer_len = len(prefix)
+                    break
+
+            if len(words) > issuer_len:
+                no_issuer = " ".join(words[issuer_len:])
                 generated.add(no_issuer)                              # travelone credit card
                 generated.add(no_issuer.replace(" ", ""))             # travelonecreditcard
 
@@ -109,15 +132,15 @@ class CardAliasIndex:
 
             # Add issuer + product-name combinations, including split compound forms.
             # e.g. "hsbc travelone" → also add "hsbc travel one", "travel one"
-            if len(words) >= 2:
-                issuer = words[0]
-                short_no_suffix = words[1]
+            if len(words) > issuer_len:
+                issuer = " ".join(words[:issuer_len])
+                short_no_suffix = words[issuer_len]
                 split_product = _split_compound(short_no_suffix)
 
-                generated.add(f"{issuer} {short_no_suffix}")    # hsbc travelone
-                generated.add(f"{issuer} {split_product}")      # hsbc travel one
-                generated.add(short_no_suffix)                   # travelone
-                generated.add(split_product)                     # travel one
+                generated.add(f"{issuer} {short_no_suffix}")    # amex platinum / hsbc travelone
+                generated.add(f"{issuer} {split_product}")      # amex platinum  / hsbc travel one
+                generated.add(short_no_suffix)                   # platinum / travelone
+                generated.add(split_product)                     # platinum / travel one
 
             # Store all aliases
             for alias in generated:
@@ -170,27 +193,47 @@ class CardAliasIndex:
                 if retry in self._alias_map:
                     return self._alias_map[retry]
 
-        # 3. Substring match: query contained in alias (e.g., "travel one" in "hsbc travel one")
+        # 3. Substring match — direction: alias is a substring of the query.
+        # The user typed a longer phrase that contains a known alias verbatim,
+        # e.g. "tell me about hsbc travel one please".
+        # Only spaced aliases are used; concatenated no-space keys like
+        # "americanexpressplatinumtravelcreditcard" would false-positive against
+        # short tokens like "credit" or "card" that happen to be substrings.
+        # The reverse direction (query inside alias) is intentionally omitted:
+        # it causes false positives for any short word that appears inside a
+        # long multi-word alias.  Word-overlap in step 4 covers prefix queries
+        # like "amex platinum" → "amex platinum travel" cleanly.
         for alias, card_id in self._alias_map.items():
-            if normalized in alias or alias in normalized:
+            if " " in alias and alias in normalized:
                 return card_id
 
         # 4. Word overlap scoring for fuzzy match.
-        # Require at least 2 matching words AND at least half the query words —
-        # this prevents single generic words like "travel" matching everything.
         query_words = set(normalized.split())
-        best_match: Optional[str] = None
-        best_score = 0
+        scores: dict[str, int] = {}  # card_id → best overlap across all its aliases
 
         for alias, card_id in self._alias_map.items():
             alias_words = set(alias.split())
             overlap = len(query_words & alias_words)
-            if overlap > best_score:
-                best_score = overlap
-                best_match = card_id
+            if overlap > scores.get(card_id, 0):
+                scores[card_id] = overlap
 
-        if best_score >= 2 and best_score >= len(query_words) / 2:
-            return best_match
+        if not scores:
+            return None
+
+        best_card = max(scores, key=lambda c: scores[c])
+        best_score = scores[best_card]
+
+        if len(query_words) == 1:
+            # Single-word query (e.g. "amex", "millennia"): allow a score of 1
+            # only when it uniquely identifies one card — no other card also scored 1.
+            if best_score == 1 and sum(1 for s in scores.values() if s >= 1) == 1:
+                return best_card
+        else:
+            # Multi-word query: require at least 2 matching words AND at least
+            # half the query words — prevents single generic words in a longer
+            # phrase from matching everything.
+            if best_score >= 2 and best_score >= len(query_words) / 2:
+                return best_card
 
         return None
 
@@ -199,11 +242,37 @@ class CardAliasIndex:
         text_lower = text.lower()
         found: Set[str] = set()
 
-        # Try all aliases as substring searches
+        # Pass 1: substring scan with the >= 6-char guard.
+        # This handles multi-word card names ("hsbc travel one", "amex platinum travel")
+        # and avoids false positives from short generic words like "card" or "gold".
         for alias, card_id in self._alias_map.items():
-            # Only use "real" aliases (not degenerate short forms) for extraction
-            # to avoid false positives like "card" matching everything
             if len(alias) >= 6 and alias in text_lower:
                 found.add(card_id)
 
+        # Pass 2: if the substring scan found nothing, try resolve() on each
+        # individual word of the text (skipping stop-words and very short tokens).
+        # This catches short issuer-only queries like "Eligibility for Amex" where
+        # "amex" (4 chars) is filtered by the >= 6 guard above, but resolve("amex")
+        # succeeds via the exact-alias lookup.
+        # Punctuation is stripped from each token before resolving so that words
+        # at the end of questions/sentences ("HSBC?", "HDFC.") still resolve.
+        if not found:
+            for raw_word in text_lower.split():
+                word = re.sub(r"[^a-z0-9]", "", raw_word)
+                if len(word) < 3 or word in _ALIAS_STOP_WORDS:
+                    continue
+                hit = self.resolve(word)
+                if hit:
+                    found.add(hit)
+
         return list(found)
+
+    def contains_card_reference(self, text: str) -> bool:
+        """
+        Return True if the text contains any recognisable card or issuer reference.
+
+        Used as a guard before applying session fallback: if the user named any
+        card (even partially, like "amex" or "millennia") the session card should
+        not be silently re-used — a clarifying question is more appropriate.
+        """
+        return bool(self.extract_from_text(text))

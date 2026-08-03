@@ -14,6 +14,7 @@ The complete pipeline:
 This engine is stateless per call — all state comes in via session.
 """
 
+import re
 from dataclasses import dataclass
 from ..conversation.session import ConversationSession
 from ..conversation.intent_extractor import IntentExtractor
@@ -78,6 +79,7 @@ class ReasoningEngine:
         intent: ExtractedIntent,
         session: ConversationSession,
         is_eligibility: bool = False,
+        alias_resolver: CardAliasIndex | None = None,
     ) -> ReasoningOutput | None:
         """
         Short-circuit for specific-card eligibility queries.
@@ -94,14 +96,75 @@ class ReasoningEngine:
         if not is_eligibility:
             return None
 
-        # For follow-up eligibility questions like "What if my salary is 7LPA?"
-        # the LLM returns no card — fall back to the card from the previous turn.
-        if intent.mentioned_card_ids:
+        # Priority 1: deterministic alias scan over the raw query text.
+        # This catches cases where the LLM failed to extract the card name
+        # (e.g. "I'm talking about HSBC Travel One") while session state
+        # holds a stale card from the previous turn.
+        card_id: str | None = None
+        if alias_resolver is not None:
+            detected = alias_resolver.extract_from_text(intent.raw_query)
+            if detected:
+                card_id = detected[0]
+
+        # Priority 2: LLM-extracted card names (validated against the store)
+        if card_id is None and intent.mentioned_card_ids:
             card_id = intent.mentioned_card_ids[0]
-        elif session.last_recommendation_card_id:
-            card_id = session.last_recommendation_card_id
-        else:
-            return None  # No card context anywhere — can't answer
+
+        # Priority 3: session fallback — ONLY for genuine card-free follow-ups
+        # like "What if my salary is 7LPA?" where the user names no card at all.
+        # Guard: if the raw query contains any recognisable card or issuer token
+        # (even a short one like "amex"), the user is referring to a specific card
+        # that the resolver couldn't pin down — ask a clarifying question instead
+        # of silently re-using the previous turn's card.
+        if card_id is None and session.last_recommendation_card_id:
+            has_card_word = (
+                alias_resolver is not None
+                and alias_resolver.contains_card_reference(intent.raw_query)
+            )
+            if not has_card_word:
+                card_id = session.last_recommendation_card_id
+
+        if card_id is None:
+            # The user asked an eligibility question but named no specific card
+            # and there is no prior card in session. Falling through to the
+            # generic recommendation flow would produce a confusing non-answer,
+            # so ask a clarifying question instead.
+            try:
+                manifests = self._registry.get_all_cards(active_only=True)
+                card_names = [m.card_name for m in manifests[:3]]
+            except Exception:
+                card_names = []
+
+            if not card_names:
+                # Registry empty (dev/test) — pretty-print raw slugs
+                card_names = [
+                    cid.replace("_", " ").title()
+                    for cid in self._store.get_all_card_ids()[:3]
+                ]
+
+            if card_names:
+                options = ", ".join(card_names)
+                clarifier = (
+                    f"I'd be happy to check eligibility for you. "
+                    f"Which card are you asking about — {options}?"
+                )
+            else:
+                clarifier = (
+                    "I'd be happy to check eligibility for you. "
+                    "Could you tell me which card you have in mind?"
+                )
+
+            session.add_turn(role="assistant", content=clarifier)
+            return ReasoningOutput(
+                recommendation_text=clarifier,
+                top_card_id=None,
+                top_card_name=None,
+                utility_breakdown=None,
+                source_citations=[],
+                has_recent_update=False,
+                confidence="high",
+                updated_session=session,
+            )
 
         # Build a targeted retrieval query scoped to this card's eligibility section
         elig_query = RetrievalQuery(
@@ -142,15 +205,32 @@ class ReasoningEngine:
                 if income_threshold:
                     break
 
-        # Fallback: regex over chunk text if the metadata field was not populated
+        # Fallback: regex over chunk text if the metadata field was not populated.
+        # Multiple patterns handle the variety of formats seen across issuers:
+        #   "minimum annual income of INR 6,00,000"   (HDFC / ICICI style)
+        #   "Personal annual income must be INR6 lakhs or above"  (Amex style)
+        #   "income of ₹6,00,000"
+        #   "INR6 lakhs or above"  (bare currency prefix + lakh word)
+        _INCOME_PATTERNS = [
+            r"(?:minimum\s+)?annual\s+income.*?(?:INR|₹|Rs\.?)\s*([\d,]+)",
+            r"income\s+(?:must\s+be|of)\s+(?:INR|₹|Rs\.?)\s*([\d,]+)",
+            r"(?:INR|₹|Rs\.?)\s*([\d,]+)\s*(?:lakhs?|lacs?|lpa)",
+        ]
         if not income_threshold:
-            import re
             for chunk in result.primary_chunks:
                 if chunk.section_type == "eligibility" or "eligibility" in chunk.content.lower():
-                    match = re.search(r"minimum annual income.*?INR?[\s,]*([\d,]+)", chunk.content, re.IGNORECASE)
-                    if match:
-                        income_threshold = int(match.group(1).replace(",", ""))
-                        break
+                    content_lower = chunk.content.lower()
+                    for pattern in _INCOME_PATTERNS:
+                        match = re.search(pattern, chunk.content, re.IGNORECASE)
+                        if match:
+                            raw = match.group(1).replace(",", "")
+                            if "lakh" in content_lower or "lac" in content_lower or "lpa" in content_lower:
+                                income_threshold = int(float(raw) * 100_000)
+                            else:
+                                income_threshold = int(raw)
+                            break
+                if income_threshold:
+                    break
 
         # Get user's stated annual income.
         # Priority order:
@@ -240,6 +320,7 @@ class ReasoningEngine:
         # Pass known card IDs so the extractor can validate/resolve LLM-returned
         # names (including partial names like "Travel One") against the live index.
         known_card_ids = self._store.get_all_card_ids()
+        log.debug("engine_known_cards", count=len(known_card_ids), cards=known_card_ids)
         intent = await self._intent_extractor.extract(
             user_prompt, session.history, known_card_ids=known_card_ids
         )
@@ -259,12 +340,96 @@ class ReasoningEngine:
         )
         if is_eligibility:
             eligibility_result = await self._handle_eligibility_lookup(
-                intent, session, is_eligibility=True
+                intent, session, is_eligibility=True, alias_resolver=alias_resolver
             )
             if eligibility_result:
                 return eligibility_result
 
-        # 2. Determine candidate cards
+        # 2a. Broad-recommendation short-circuit.
+        # "Best card", "which card should I get?" — is_broad_recommendation=True.
+        # These are legitimate all-card searches BUT only once the profile is rich
+        # enough to rank meaningfully.  Until then, return clarifying questions so
+        # the engine doesn't waste 3 LLM calls producing a generic non-answer.
+        if intent.is_broad_recommendation:
+            from ..conversation.clarifying_questions import (
+                CLARIFYING_QUESTIONS,
+                build_clarifying_message,
+                has_sufficient_profile,
+            )
+            primary_goal_known = bool(session.profile.persona_hint)
+            annual_spend_known = bool(session.profile.spend_patterns or session.profile.monthly_spend_inr)
+            signals_present = sum([
+                primary_goal_known,
+                annual_spend_known,
+                bool(session.profile.held_card_ids),
+                bool(session.profile.annual_income_inr or session.profile.monthly_income_inr),
+                bool(session.profile.travels_internationally),
+            ])
+            if not has_sufficient_profile(
+                primary_goal_known=primary_goal_known,
+                annual_spend_known=annual_spend_known,
+                signals_present=signals_present,
+            ):
+                clarifier = build_clarifying_message()
+                log.info("broad_query_clarifying", signals_present=signals_present,
+                         prompt_preview=user_prompt[:60])
+                session.add_turn(role="assistant", content=clarifier)
+                return ReasoningOutput(
+                    recommendation_text=clarifier,
+                    top_card_id=None,
+                    top_card_name=None,
+                    utility_breakdown=None,
+                    source_citations=[],
+                    has_recent_update=False,
+                    confidence="high",
+                    updated_session=session,
+                )
+            # Profile is rich enough — fall through to full ranking pipeline.
+
+        # 2b. Determine candidate cards.
+        # Guard: if the resolver found no card signal at all AND this is not a
+        # broad "help me choose" query, the user named a specific card the system
+        # couldn't identify.  Returning all cards produces a confusing dense
+        # search result — ask a clarifying question instead.
+        no_card_resolved = (
+            not alias_resolver.contains_card_reference(intent.raw_query)
+            and not intent.mentioned_card_ids
+            and not session.profile.held_card_ids
+            and not intent.is_broad_recommendation
+        )
+        if no_card_resolved:
+            try:
+                manifests = self._registry.get_all_cards(active_only=True)
+                card_names = [m.card_name for m in manifests[:3]]
+            except Exception:
+                card_names = []
+            if not card_names:
+                card_names = [
+                    cid.replace("_", " ").title()
+                    for cid in known_card_ids[:3]
+                ]
+            if card_names:
+                options = ", ".join(card_names)
+                clarifier = (
+                    f"Could you clarify which card you're asking about? "
+                    f"For example: {options}."
+                )
+            else:
+                clarifier = "Could you clarify which card you're asking about?"
+            log.info("clarifying_question_sent", reason="no_card_resolved",
+                     prompt_preview=user_prompt[:60])
+            session.add_turn(role="assistant", content=clarifier)
+            return ReasoningOutput(
+                recommendation_text=clarifier,
+                top_card_id=None,
+                top_card_name=None,
+                utility_breakdown=None,
+                source_citations=[],
+                has_recent_update=False,
+                confidence="high",
+                updated_session=session,
+            )
+
         candidate_cards = self._resolve_candidate_cards(intent, session)
         log.info("candidates_resolved", cards=candidate_cards)
 
@@ -365,14 +530,26 @@ class ReasoningEngine:
     def _resolve_candidate_cards(self, intent, session) -> list[str]:
         """Determine which cards to evaluate."""
         all_card_ids = self._store.get_all_card_ids()
+        resolver = CardAliasIndex.from_card_ids(all_card_ids)
+
+        # Priority 1: deterministic alias scan — more reliable than LLM extraction.
+        # Catches card names the LLM failed to lift out of the raw query text.
+        detected = resolver.extract_from_text(intent.raw_query)
+        if detected:
+            return [c for c in detected if c in all_card_ids]
+
+        # Priority 2: LLM-extracted card IDs (already validated by the extractor)
         if intent.mentioned_card_ids:
             valid = [cid for cid in intent.mentioned_card_ids if cid in all_card_ids]
             if valid:
                 return valid
+
+        # Priority 3: cards the user already holds (scoped comparison)
         if session.profile.held_card_ids:
             valid = [cid for cid in session.profile.held_card_ids if cid in all_card_ids]
             if valid:
                 return valid
+
         return all_card_ids
 
     def _build_retrieval_query(self, intent, session) -> str:
